@@ -117,19 +117,13 @@ button, select {
 }
 
 .sound {
-    right: 68px;
-    bottom: 16px;
-}
-
-.quality {
     right: 120px;
     bottom: 16px;
 }
 
-/* In the place of the sound button, hidden by the "Tap to turn the sound
-   on" hint. */
-.quality.covered {
+.quality {
     right: 68px;
+    bottom: 16px;
 }
 
 

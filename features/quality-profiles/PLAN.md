@@ -110,8 +110,9 @@ phone = '720p30'
 
 ## UI
 
-- **Gear button** at the bottom right, left of the speaker button (right
-  to left: fullscreen, sound, quality), fading with the other controls.
+- **Gear button** at the bottom right, between the speaker and fullscreen
+  buttons (right to left: fullscreen, quality, sound), fading with the
+  other controls.
 - **Menu**: a small popover above the gear, one row per profile (short
   name, details, a check on the current one). It closes on a choice, a
   tap outside, or Escape, and the controls do not fade while it is open.
@@ -170,9 +171,10 @@ phone = '720p30'
 - **Phone detection**: `navigator.userAgentData.mobile`, or no fine
   pointer at all; otherwise a coarse primary pointer and no fine one.
 - **Menu** is `position: fixed` and placed by script against the viewport,
-  above the gear or, without room (phones in portrait), below it. While
-  the "Tap to turn the sound on" hint hides the speaker button, the gear
-  takes its place on desktops and hides on phones (the hint covers it).
+  above the gear or, without room (phones in portrait), below it. The
+  gear sits next to the fullscreen button, so it stays put while the
+  "Tap to turn the sound on" hint hides the speaker button; on phones the
+  hint covers it, so it hides too.
 - The text key is `profile`: `quality` already names the signal levels.
 - **Not done**: an NVENC session budget. Two profiles on four tuners with
   pre-warming reach about 8 sessions; the limit is 12 on current GeForce
