@@ -469,3 +469,41 @@ def test_cli_import_unsupported(installed, tmp_path, caplog):
         __main__.main(['import', '--standard', 'fake', str(path)])
     assert info.value.code == 1
     assert 'Fake files cannot be imported yet' in caplog.text
+
+
+@pytest.mark.parametrize('text, table', [
+    ("[server]\nport = 1\nstandard = 'isdbt'\n", 'server'),
+    ("[standards.isdbt]\noneseg = true\nstandard = 'isdbt'\n",
+     'standards.isdbt'),
+])
+def test_config_explains_a_misplaced_standard(text, table):
+    document = tomllib.loads(text)
+    with pytest.raises(ConfigError, match=rf'move `standard = \.\.\.` '
+                       rf'above \[{table}\]'):
+        validate({**document, 'channels': [CHANNEL]})
+
+
+def test_cli_import_records_the_command(tmp_path, capsys):
+    path = tmp_path / 'channels.conf'
+    path.write_text('[One Seg]\n\tSERVICE_ID = 24\n'
+                    '\tFREQUENCY = 521142857\n')
+    __main__.main(['import', '--oneseg', str(path)])
+    text = capsys.readouterr().out
+    assert text.startswith(
+        '# Generated with:\n'
+        f'#   sintonia import --standard isdbt --set oneseg=true {path}\n'
+    )
+    document = tomllib.loads(text)
+    assert document['standard'] == 'isdbt'
+    assert document['channels'][0]['name'] == 'One Seg'
+    validate(document)
+
+
+def test_command_quotes_and_leaves_out_defaults():
+    standard = Fake(Namespace({'step': 3}))
+    assert __main__._command('scan', standard, '--channels', '1 - 3') == (
+        "sintonia scan --standard fake --set step=3 --channels '1 - 3'"
+    )
+    assert __main__._command('scan', fake(), '--channels', '1-3') == (
+        'sintonia scan --standard fake --channels 1-3'
+    )

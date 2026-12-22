@@ -505,8 +505,10 @@ Each step keeps the suite green and ISDB-T behaviour unchanged.
 - No `standard` means `'isdbt'`; no `[standards.isdbt]` means its
   defaults. `bandwidth` on channels stays valid.
 - The HTTP API and UI do not change; the state gains a multiplex label.
-- `sintonia scan` and `import` output for ISDB-T is unchanged: the
-  default standard is not named, so 1.0 reads it too.
+- `sintonia scan` and `import` output now starts with the command that
+  made it and `standard = '<name>'`, for every standard. 1.0 would reject
+  the `standard` line; the configuration is not settled yet, so
+  consistency wins.
 
 ## Later
 
@@ -528,11 +530,13 @@ Where the implementation differs from the design above, and why:
 - **`Tables`** has no `pids` (it gets the whole stream and filters itself,
   as the section reader did) and no `has_services`; `names()` serves the
   scan progress. The core measures corrupt packets itself.
-- **Scan output** names the standard only when it is not the default, and
-  writes no `[standards.<name>]` options: options shape the scan, not the
-  channels, and a `standard = ...` key must stay above every table, which
-  is easy to break by adding `[server]` at the top as the README says.
-  For other standards the line carries a comment saying so.
+- **Scan output** always writes `standard = '<name>'`, followed by a
+  comment to add settings below it: TOML puts a key that follows a
+  `[table]` in that table. The configuration check recognises that
+  mistake and says so. The options are not written as settings (they
+  shape the scan, not the channels); the header records the command
+  instead, with the options not at their defaults:
+  `sintonia scan --standard isdbt --set oneseg=true --channels 15,22`.
 - **`Service.quality`** is a float, higher is better.
 - **`DvbFamily`** hooks: `service_number()`, `is_tv(service_id, service)`,
   `charset`, `fallback_major(multiplex)` (ISDB-T: the RF channel) and
@@ -541,8 +545,9 @@ Where the implementation differs from the design above, and why:
   8859-15).
 - **Import numbering**: numbers are tuples, so a service named
   `38.02 OPA` is imported as `38.2`, as the scan and TVs number it, not
-  `38.02`. Everything else is byte-for-byte the same, checked against
-  the 1.0 output for the recorded captures and the dvbv5 sample.
+  `38.02`. Apart from the header and the `standard` line, the output is
+  byte-for-byte the same, checked against the 1.0 output for the
+  recorded captures and the dvbv5 sample.
 - **Frontend**: `Frontend.open(readonly=True)` reads the delivery systems
   while the server is tuning, so `sintonia check` works next to it. An
   adapter whose capabilities cannot be read passes the check.

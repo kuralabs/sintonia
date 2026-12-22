@@ -98,9 +98,9 @@ def test_toml_round_trip():
     text = to_toml(to_channels(entries), standard=isdbt())
     assert "name = '15-UCR HD'" in text
     assert 'name = "Bob\'s TV"' in text
-    # The default standard is not named.
-    assert 'standard' not in text
+    assert text.startswith("\nstandard = 'isdbt'\n# Add settings")
     config = validate(tomllib.loads(text))
+    assert config.standard == 'isdbt'
     assert "Bob's TV" in [channel.name for channel in config.channels]
 
 

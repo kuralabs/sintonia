@@ -221,6 +221,29 @@ def options(standard, document, path=None):
                   path or f'standards.{standard.name}')
 
 
+def _misplaced_standard(document):
+    """
+    :raises ConfigError: If ``standard = ...`` follows a ``[table]``,
+     which TOML puts in that table, with a message saying so.
+    """
+    tables = [
+        (name, value) for name, value in document.items()
+        if name != 'standards' and isinstance(value, dict)
+    ]
+    sections = document.get('standards')
+    if isinstance(sections, dict):
+        tables += [
+            (f'standards.{name}', value) for name, value in sections.items()
+            if isinstance(value, dict)
+        ]
+    for name, table in tables:
+        if 'standard' in table:
+            raise ConfigError(
+                f'{name}.standard: move `standard = ...` above [{name}]: '
+                'TOML puts a key that follows a [table] in that table'
+            )
+
+
 def validate(document):
     """
     Validate and normalise a configuration document.
@@ -232,6 +255,7 @@ def validate(document):
 
     :raises ConfigError: If the document does not match the schema.
     """
+    _misplaced_standard(document)
     normalized = _check(SCHEMA, document, '')
 
     installed = standards.available()

@@ -78,8 +78,9 @@ and keeps the configuration next to it.
    the ones you do not want: the order of the list is the Up/Down order.
    `./sintonia.sh scan --channels 14-51` scans fewer RF channels.
 
-3. Add your settings at the top of `config.toml`, before the channels.
-   The defaults suit one NVIDIA GPU, so you may need none:
+3. Add your settings to `config.toml`, below the `standard` line and
+   above the channels. The defaults suit one NVIDIA GPU, so you may need
+   none:
 
    ```toml
    [server]
@@ -131,7 +132,7 @@ example.
 | `mediamtx.webrtc_udp_port` | `8189` | UDP port the video reaches clients on |
 | `mediamtx.webrtc_hosts` | `[]` | Extra addresses to offer clients (see below) |
 | `streams.idle_timeout` | `30` | Seconds without viewers before a channel stops |
-| `standard` | `'isdbt'` | Broadcast standard; keep it above every `[table]` |
+| `standard` | `'isdbt'` | Broadcast standard; must come before every `[table]` |
 | `standards.isdbt.oneseg` | `false` | Scan and import: offer one-seg services |
 
 Each channel has a `number`, a `name`, the multiplex `frequency` in Hz and
@@ -156,7 +157,8 @@ standard = 'dvbt'       # above every [table]
 ```
 
 `sintonia scan --standard NAME --set KEY=VALUE` scans with another
-standard and its options.
+standard and its options. The channel list it writes starts with the
+command that made it and the `standard` line.
 
 A plugin is a Python package with a subclass of
 `sintonia.standards.base.Standard` (or of `DvbFamily`, for standards with
