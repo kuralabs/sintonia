@@ -19,6 +19,8 @@ import { WhepSession } from './whep.js';
 const TEXT = {
     en: {
         unmute: 'Tap to turn the sound on',
+        mute: 'Mute (M)',
+        soundOn: 'Turn the sound on (M)',
         fullscreen: 'Fullscreen (F)',
         channels: 'Channels (P)',
         details: 'Signal details (I)',
@@ -36,6 +38,8 @@ const TEXT = {
     },
     es: {
         unmute: 'Toque para activar el sonido',
+        mute: 'Silenciar (M)',
+        soundOn: 'Activar el sonido (M)',
         fullscreen: 'Pantalla completa (F)',
         channels: 'Canales (P)',
         details: 'Detalles de la señal (I)',
@@ -356,17 +360,49 @@ video.addEventListener('playing', () => {
 
 /* Sound ----------------------------------------------------------------- */
 
-function unmute() {
-    if (video.muted) {
-        video.muted = false;
+/*
+ * Browsers only autoplay muted video, so the page starts muted. The first
+ * gesture turns the sound on, unless the viewer muted it on purpose: that
+ * choice is remembered, and only the sound button (or M) undoes it.
+ */
+let wantSound = !load('muted', false);
+
+function setSound(on) {
+    wantSound = on;
+    save('muted', !on);
+    video.muted = !on;
+    if (on) {
         video.play().catch(() => {});
     }
-    $('unmute').hidden = true;
+    renderSound();
 }
 
-video.addEventListener('volumechange', () => {
-    $('unmute').hidden = !video.muted;
-});
+function toggleSound() {
+    // Muted by the browser, not the viewer: this turns the sound on.
+    setSound(video.muted);
+}
+
+/* Any gesture on the page allows sound: turn it on if wanted. */
+function soundGesture() {
+    if (wantSound && video.muted) {
+        setSound(true);
+    }
+}
+
+function renderSound() {
+    // While the hint shows, it is the sound control: on phones the button
+    // would sit under it.
+    const hint = video.muted && wantSound;
+    $('unmute').hidden = !hint;
+    const button = $('sound');
+    button.hidden = hint;
+    button.classList.toggle('muted', video.muted);
+    const text = video.muted ? T.soundOn : T.mute;
+    button.setAttribute('aria-label', text);
+    button.title = text;
+}
+
+video.addEventListener('volumechange', renderSound);
 
 /* Fullscreen, pane, idle controls --------------------------------------- */
 
@@ -439,7 +475,7 @@ document.addEventListener('keydown', (event) => {
             break;
         case 'm':
         case 'M':
-            video.muted = !video.muted;
+            toggleSound();
             break;
         case 'i':
         case 'I':
@@ -450,7 +486,7 @@ document.addEventListener('keydown', (event) => {
     }
     if (handled) {
         event.preventDefault();
-        unmute();
+        soundGesture();
         wake();
     }
 });
@@ -474,14 +510,18 @@ player.addEventListener('touchend', (event) => {
         // Swipe up for the next channel, like scrolling a list.
         select(state.index + (dy < 0 ? 1 : -1));
     }
-    unmute();
+    // Buttons handle sound themselves: the sound button would otherwise
+    // turn it on here and off again on its click.
+    if (!event.target.closest('button')) {
+        soundGesture();
+    }
     wake();
 }, { passive: true });
 
 player.addEventListener('mousemove', wake);
 player.addEventListener('click', (event) => {
     if (event.target === video) {
-        unmute();
+        soundGesture();
     }
     wake();
 });
@@ -490,7 +530,8 @@ player.addEventListener('dblclick', (event) => {
         toggleFullscreen();
     }
 });
-$('unmute').addEventListener('click', unmute);
+$('unmute').addEventListener('click', () => setSound(true));
+$('sound').addEventListener('click', toggleSound);
 $('fullscreen').addEventListener('click', toggleFullscreen);
 $('pane-toggle').addEventListener('click', togglePane);
 $('signal').addEventListener('click', () => toggleDetails());
@@ -552,7 +593,7 @@ async function start() {
 
     connectEvents();
     wake();
-    $('unmute').hidden = !video.muted;
+    renderSound();
 
     if (!state.channels.length) {
         showMessage(T.noChannels);

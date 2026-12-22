@@ -116,6 +116,19 @@ button, select {
     top: 16px;
 }
 
+.sound {
+    right: 68px;
+    bottom: 16px;
+}
+
+.sound .sound-off, .sound.muted .sound-on {
+    display: none;
+}
+
+.sound.muted .sound-off {
+    display: block;
+}
+
 /* Controls fade out while the mouse is still. */
 .player.idle .control, .player.idle {
     cursor: none;
