@@ -19,12 +19,16 @@ Only what Sintonía needs is implemented, with ctypes mirrors of the
 structures in ``<linux/dvb/frontend.h>`` and ``<linux/dvb/dmx.h>``. The
 sizes and ioctl numbers are checked against the kernel headers in the test
 suite.
+
+The ``DTV_*`` property commands and ``SYS_*`` delivery systems are part of
+the plugin API: standards tune with them (see ``sintonia.standards``).
 """
 
 import ctypes
 import errno
 import fcntl
 import os
+import sys
 from pathlib import Path
 
 DVB_ROOT = Path('/dev/dvb')
@@ -33,12 +37,53 @@ DVB_ROOT = Path('/dev/dvb')
 DTV_TUNE = 1
 DTV_CLEAR = 2
 DTV_FREQUENCY = 3
+DTV_MODULATION = 4
 DTV_BANDWIDTH_HZ = 5
+DTV_INVERSION = 6
+DTV_SYMBOL_RATE = 8
+DTV_INNER_FEC = 9
+DTV_VOLTAGE = 10
+DTV_TONE = 11
+DTV_PILOT = 12
+DTV_ROLLOFF = 13
 DTV_DELIVERY_SYSTEM = 17
+DTV_STREAM_ID = 42
+DTV_ENUM_DELSYS = 44
 DTV_STAT_SIGNAL_STRENGTH = 62
 DTV_STAT_CNR = 63
 
+# enum fe_delivery_system.
+SYS_UNDEFINED = 0
+SYS_DVBC_ANNEX_A = 1
+SYS_DVBC_ANNEX_B = 2
+SYS_DVBT = 3
+SYS_DSS = 4
+SYS_DVBS = 5
+SYS_DVBS2 = 6
+SYS_DVBH = 7
 SYS_ISDBT = 8
+SYS_ISDBS = 9
+SYS_ISDBC = 10
+SYS_ATSC = 11
+SYS_ATSCMH = 12
+SYS_DTMB = 13
+SYS_CMMB = 14
+SYS_DAB = 15
+SYS_DVBT2 = 16
+SYS_TURBO = 17
+SYS_DVBC_ANNEX_C = 18
+SYS_DVBC2 = 19
+
+#: Delivery system names, as ``dvbv5-scan`` writes them.
+SYSTEM_NAMES = {
+    'DVBC/ANNEX_A': SYS_DVBC_ANNEX_A, 'DVBC/ANNEX_B': SYS_DVBC_ANNEX_B,
+    'DVBT': SYS_DVBT, 'DSS': SYS_DSS, 'DVBS': SYS_DVBS,
+    'DVBS2': SYS_DVBS2, 'DVBH': SYS_DVBH, 'ISDBT': SYS_ISDBT,
+    'ISDBS': SYS_ISDBS, 'ISDBC': SYS_ISDBC, 'ATSC': SYS_ATSC,
+    'ATSCMH': SYS_ATSCMH, 'DTMB': SYS_DTMB, 'CMMB': SYS_CMMB,
+    'DAB': SYS_DAB, 'DVBT2': SYS_DVBT2, 'TURBO': SYS_TURBO,
+    'DVBC/ANNEX_C': SYS_DVBC_ANNEX_C, 'DVBC2': SYS_DVBC2,
+}
 
 # enum fe_status.
 FE_HAS_SIGNAL = 0x01
@@ -215,15 +260,19 @@ class Frontend:
         self.path = DVB_ROOT / f'adapter{adapter}' / 'frontend0'
         self._fd = None
 
-    def open(self):
+    def open(self, readonly=False):
         """
-        Open the frontend for tuning.
+        Open the frontend.
+
+        :param bool readonly: Open for reading the status and capabilities
+         only. This works while another program is tuning it.
 
         :raises OSError: If the device cannot be opened (for example, it is
          in use by another program).
         """
         if self._fd is None:
-            self._fd = os.open(self.path, os.O_RDWR | os.O_NONBLOCK)
+            mode = os.O_RDONLY if readonly else os.O_RDWR
+            self._fd = os.open(self.path, mode | os.O_NONBLOCK)
 
     def close(self):
         """
@@ -233,25 +282,34 @@ class Frontend:
             os.close(self._fd)
             self._fd = None
 
-    def tune(self, frequency, bandwidth, delivery_system=SYS_ISDBT):
+    def set_properties(self, properties):
         """
-        Start tuning to a multiplex. Returns immediately; poll ``status()``
-        for the lock.
+        Start tuning. Returns immediately; poll ``status()`` for the lock.
 
-        :param int frequency: Centre frequency in Hz.
-        :param int bandwidth: Channel bandwidth in Hz.
-        :param int delivery_system: ``SYS_*`` constant.
+        :param list properties: ``(DTV_*, value)`` pairs describing the
+         multiplex, without ``DTV_CLEAR`` and ``DTV_TUNE``, which are
+         added.
 
         :raises OSError: If the driver rejects the parameters.
         """
-        props, _array = _properties([
-            (DTV_CLEAR, 0),
-            (DTV_DELIVERY_SYSTEM, delivery_system),
-            (DTV_FREQUENCY, frequency),
-            (DTV_BANDWIDTH_HZ, bandwidth),
-            (DTV_TUNE, 0),
-        ])
+        props, _array = _properties(
+            [(DTV_CLEAR, 0), *properties, (DTV_TUNE, 0)]
+        )
         fcntl.ioctl(self._fd, FE_SET_PROPERTY, props)
+
+    def delivery_systems(self):
+        """
+        The delivery systems the frontend supports.
+
+        :return: ``SYS_*`` constants.
+        :rtype: frozenset
+        """
+        props, array = _properties([(DTV_ENUM_DELSYS, 0)])
+        fcntl.ioctl(self._fd, FE_GET_PROPERTY, props)
+        # u.buffer: __u8 data[32], then __u32 len.
+        raw = bytes(array[0].u.raw)
+        length = min(int.from_bytes(raw[32:36], sys.byteorder), 32)
+        return frozenset(raw[:length])
 
     def status(self):
         """

@@ -14,7 +14,7 @@
 
 import ctypes
 
-from sintonia import dvb
+from sintonia import frontend as dvb
 
 
 def test_abi_matches_kernel_headers():

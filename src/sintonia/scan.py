@@ -13,20 +13,13 @@
 # limitations under the License.
 
 """
-Turn a ``dvbv5-scan`` channel file into Sintonía ``[[channels]]`` entries.
+Channel lists: ``[[channels]]`` entries from numbered services, as TOML,
+and from ``dvbv5-scan`` channel files (``sintonia import``).
 """
 
-import re
-
-# ISDB-T service_id bits 4-3 give the service type; 0b11 is a partial
-# reception (one-seg) service.
-ONESEG_MASK = 0x18
-ONESEG_NAME = re.compile(r'one[ -]?seg|1[ -]?seg', re.IGNORECASE)
-
-DOTTED_NUMBER = re.compile(r'\b(\d+)\.(\d+)\b')
-LEADING_NUMBER = re.compile(r'^\s*(\d+)\b')
-NAMED_NUMBER = re.compile(r'\b(?:canal|ch\.?|channel)\s*(\d+)\b',
-                          re.IGNORECASE)
+from . import standards
+from .frontend import SYSTEM_NAMES
+from .standards.base import format_number
 
 
 def parse(text):
@@ -53,132 +46,56 @@ def parse(text):
     return entries
 
 
-def is_oneseg(entry):
+def import_channels(standard, entries):
     """
-    :param dict entry: A parsed entry.
+    Convert parsed dvbv5 entries into channel configurations.
 
-    :return: Whether it is a one-seg (low resolution, mobile) service.
-    :rtype: bool
-    """
-    service_id = int(entry.get('SERVICE_ID', 0))
-    return (service_id & ONESEG_MASK == ONESEG_MASK
-            or bool(ONESEG_NAME.search(entry['name'])))
-
-
-def _major(name):
-    """
-    The channel number a service name suggests.
-
-    :param str name: Service name.
-
-    :return: ``(major, minor)``, minor being ``None`` when only the major
-     number appears, or ``None`` when the name has no number.
-    :rtype: tuple or None
-    """
-    if match := DOTTED_NUMBER.search(name):
-        return int(match[1]), match[2]
-    for pattern in (LEADING_NUMBER, NAMED_NUMBER):
-        if match := pattern.search(name):
-            return int(match[1]), None
-    return None
-
-
-def rf_channel(frequency):
-    """
-    The 6 MHz (Americas/Japan ISDB-T) channel number of a frequency.
-
-    :param int frequency: Centre frequency in Hz.
-
-    :return: The VHF-high (7-13) or UHF (14-69) channel, or ``None``.
-    :rtype: int or None
-    """
-    for first, base, last in ((7, 177142857, 13), (14, 473142857, 69)):
-        channel = first + round((frequency - base) / 6e6)
-        centre = base + (channel - first) * 6e6
-        if first <= channel <= last and abs(frequency - centre) < 1e6:
-            return channel
-    return None
-
-
-def to_channels(entries, include_oneseg=False):
-    """
-    Convert parsed entries into channel configurations.
-
-    Channel numbers come from the service names (``'15-UCR HD'`` becomes
-    ``15.1``); otherwise from the RF channel (629.142857 MHz is UHF 40, so
-    ``40.1``); otherwise the next free whole number.
-
-    :param list entries: Output of ``parse()``.
-    :param bool include_oneseg: Keep one-seg services.
+    :param standard: The standard of the channels.
+    :type standard: sintonia.standards.base.Standard
+    :param list entries: Output of ``parse()``. Entries of other delivery
+     systems are left out.
 
     :return: Channel dicts in ``[[channels]]`` format, sorted by number
      (Up/Down follows this order).
     :rtype: list
+
+    :raises NotImplementedError: If the standard cannot import.
     """
-    services = []
-    seen = set()
-    for entry in entries:
-        if 'SERVICE_ID' not in entry or 'FREQUENCY' not in entry:
-            continue
-        if not include_oneseg and is_oneseg(entry):
-            continue
-        # The same service twice, e.g. when scan files are concatenated.
-        key = (int(entry['FREQUENCY']), int(entry['SERVICE_ID']))
-        if key in seen:
-            continue
-        seen.add(key)
-        services.append(entry)
-    used = set()
-    numbered = []
-    for entry in services:
-        suggestion = _major(entry['name'])
-        if suggestion is None:
-            channel = rf_channel(int(entry['FREQUENCY']))
-            suggestion = (channel, None) if channel else None
-        number = None
-        if suggestion is not None:
-            major, minor = suggestion
-            if minor is not None and f'{major}.{minor}' not in used:
-                number = f'{major}.{minor}'
-            else:
-                minor = 1
-                while f'{major}.{minor}' in used:
-                    minor += 1
-                number = f'{major}.{minor}'
-            used.add(number)
-        numbered.append([entry, number])
+    entries = [
+        entry for entry in entries
+        if 'DELIVERY_SYSTEM' not in entry
+        or SYSTEM_NAMES.get(entry['DELIVERY_SYSTEM'])
+        in standard.delivery_systems
+    ]
+    return format_channels(standard, standard.from_dvbv5(entries))
 
-    free = 1
-    for item in numbered:
-        if item[1] is None:
-            while str(free) in used:
-                free += 1
-            item[1] = str(free)
-            used.add(item[1])
 
+def format_channels(standard, services, comments=None):
+    """
+    Number services and turn them into channel configurations.
+
+    :param standard: The standard of the services.
+    :type standard: sintonia.standards.base.Standard
+    :param list services: ``Service`` objects.
+    :param dict comments: A comment for the channels of each multiplex.
+
+    :return: Channel dicts in ``[[channels]]`` format, sorted by number.
+    :rtype: list
+    """
     channels = []
-    for entry, number in numbered:
+    for service, number in standard.number(services):
+        fields = standard.channel_fields(service.multiplex)
         channel = {
-            'number': number,
-            'name': entry['name'],
-            'frequency': int(entry['FREQUENCY']),
-            'service_id': int(entry['SERVICE_ID']),
+            'number': format_number(number),
+            'name': service.name,
+            'frequency': fields.pop('frequency'),
+            'service_id': service.service_id,
+            **fields,
         }
-        bandwidth = int(entry.get('BANDWIDTH_HZ', 6000000))
-        if bandwidth != 6000000:
-            channel['bandwidth'] = bandwidth
+        if comments and service.multiplex in comments:
+            channel['comment'] = comments[service.multiplex]
         channels.append(channel)
-    return sorted(channels, key=lambda c: _number_key(c['number']))
-
-
-def _number_key(number):
-    """
-    :param str number: Channel number such as ``'38.02'``.
-
-    :return: A key that sorts channel numbers numerically.
-    :rtype: tuple
-    """
-    return tuple(int(part) for part in number.split('.'))
+    return channels
 
 
 def _toml_string(value):
@@ -200,18 +117,27 @@ IMPORT_HEADER = (
 )
 
 
-def to_toml(channels, header=IMPORT_HEADER):
+def to_toml(channels, header=IMPORT_HEADER, standard=None):
     """
     Render channels as TOML ``[[channels]]`` tables.
 
-    :param list channels: Output of ``to_channels()``. An optional
+    :param list channels: Output of ``format_channels()``. An optional
      ``comment`` key is written as a comment above its table.
     :param tuple header: Lines of the leading comment.
+    :param standard: The standard of the channels; named in the output
+     unless it is the default.
+    :type standard: sintonia.standards.base.Standard
 
     :return: TOML text.
     :rtype: str
     """
     lines = [f'# {line}' if line else '#' for line in header]
+    if standard is not None and standard.name != standards.DEFAULT:
+        lines += [
+            '',
+            '# Keep this line above every [table] (TOML).',
+            f'standard = {_toml_string(standard.name)}',
+        ]
     for channel in channels:
         lines.append('')
         if channel.get('comment'):

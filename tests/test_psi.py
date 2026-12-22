@@ -12,29 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from pathlib import Path
-
-import pytest
-
-from sintonia.si import (
-    PACKET_SIZE,
-    Multiplex,
-    SectionReader,
-    crc32,
-    decode_text,
-)
-
-DATA = Path(__file__).parent / 'data' / 'si'
-
-
-def load(name):
-    """
-    Feed a capture (PAT, NIT and SDT packets of one multiplex, recorded
-    in Costa Rica) to a Multiplex.
-    """
-    multiplex = Multiplex()
-    multiplex.feed((DATA / name).read_bytes())
-    return multiplex
+from sintonia.psi import PACKET_SIZE, SectionReader, Tables, crc32
 
 
 def section(table_id, extension, body, number=0, last=0):
@@ -83,18 +61,6 @@ def test_crc32_check_value():
     assert crc32(pat) == 0
 
 
-@pytest.mark.parametrize('raw, text', [
-    (b'CANAL 6 HD', 'CANAL 6 HD'),
-    (b'Telef\xedsica', 'Telefísica'),
-    (b'\x15Teletica \xc3\xb1', 'Teletica ñ'),
-    (b'\x10\x00\x01Ca\xf1a', 'Caña'),
-    (b'\x86OPA\x87 ', 'OPA'),
-    (b'', ''),
-])
-def test_decode_text(raw, text):
-    assert decode_text(raw) == text
-
-
 def test_reader_reassembles_across_packets_and_reads():
     body = bytes(range(200)) * 2
     data = packets(0x11, section(0x42, 7, body))
@@ -133,30 +99,12 @@ def test_reader_resynchronises():
     assert len(reader.feed(b'\x00\x12' + data)) == 1
 
 
-def test_multiplex_with_nit():
-    multiplex = load('uhf22.ts')
-    assert multiplex.complete
-    assert multiplex.tsid == 601
-    assert multiplex.network_name == 'REPRETEL'
-    assert multiplex.remote_key == 6
-    assert multiplex.programs == [19256, 19232, 19233]
-    assert multiplex.services[19232] == {
-        'type': 0x01, 'provider': 'REPRETEL', 'name': 'CANAL 6 HD',
-    }
-    assert multiplex.services[19256]['type'] == 0xC0  # one-seg
-
-
-def test_multiplex_without_nit():
-    multiplex = load('uhf40.ts')
-    assert not multiplex.complete
-    assert multiplex.has_services
-    assert multiplex.remote_key is None
-    assert multiplex.services[53921]['name'] == 'Teleuno'
-
-
-def test_multiplex_without_pat_uses_sdt_transport_stream():
-    multiplex = load('uhf29.ts')
-    assert multiplex.programs is None
-    assert multiplex.tsid == 2902
-    assert multiplex.remote_key == 2
-    assert len(multiplex.services) == 8
+def test_tables_gather_sections_of_a_table():
+    tables = Tables({(0x11, 0x42)})
+    first = section(0x42, 7, bytes(10), number=0, last=1)
+    second = section(0x42, 7, bytes(20), number=1, last=1)
+    assert tables.add(0x11, first) is None
+    assert tables.add(0x11, second) == (0x42, [first, second])
+    # Other PIDs and tables are ignored.
+    assert tables.add(0x10, section(0x42, 7, bytes(10))) is None
+    assert tables.add(0x11, section(0x46, 7, bytes(10))) is None

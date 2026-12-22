@@ -16,7 +16,14 @@
 Configuration loading and validation.
 
 The configuration is a TOML file. It is validated and normalised (defaults
-filled in) with a ferberus schema, then exposed as an objns ``Namespace``.
+filled in) with ferberus schemas, then exposed as an objns ``Namespace``.
+
+Validation has two passes. The first validates the core's sections, lets
+``[standards.<name>]`` and the channels' extra fields through, and checks
+that the standards named are installed. The second validates those with
+the schemas of the standards: ``[standards.<name>]`` with the standard's
+``schema``, and the channels' extra fields with the selected standard's
+``channel_schema``.
 """
 
 import tomllib
@@ -25,6 +32,8 @@ from pathlib import Path
 
 from ferberus import Validator
 from objns import Namespace
+
+from . import standards
 
 HWACCELS = ['nvidia', 'vaapi', 'qsv', 'none']
 OUTPUTS = ['1080p60', '1080p30', '720p60']
@@ -39,11 +48,17 @@ CHANNEL_SCHEMA = {
     'service_id': {
         'type': 'integer', 'required': True, 'min': 1, 'max': 65535,
     },
-    'bandwidth': {'type': 'integer', 'default': 6000000, 'min': 1},
     'audio': {'type': 'integer', 'default': 0, 'min': 0},
 }
 
 SCHEMA = {
+    # The broadcast standard of the channels, and the standards' options.
+    'standard': {'type': 'string', 'default': standards.DEFAULT},
+    'standards': {
+        'type': 'dict',
+        'default': {},
+        'valuesrules': {'type': 'dict'},
+    },
     'server': {
         'type': 'dict',
         'default': {},
@@ -132,7 +147,10 @@ SCHEMA = {
         'type': 'list',
         'required': True,
         'minlength': 1,
-        'schema': {'type': 'dict', 'schema': CHANNEL_SCHEMA},
+        # Fields of the standard are validated in the second pass.
+        'schema': {
+            'type': 'dict', 'schema': CHANNEL_SCHEMA, 'allow_unknown': True,
+        },
     },
 }
 
@@ -164,6 +182,45 @@ def _format_errors(errors, prefix=''):
     return lines
 
 
+def _check(schema, document, path):
+    """
+    Validate a document against a schema.
+
+    :param dict schema: ferberus schema.
+    :param dict document: What to validate.
+    :param str path: Dotted path of the document, for the messages.
+
+    :return: The normalised document.
+    :rtype: dict
+
+    :raises ConfigError: If the document does not match the schema.
+    """
+    validator = Validator(schema)
+    if not validator.validate(deepcopy(document)):
+        raise ConfigError(
+            'invalid configuration:\n  '
+            + '\n  '.join(_format_errors(validator.errors, path))
+        )
+    return validator.document
+
+
+def options(standard, document, path=None):
+    """
+    Validate the options of a standard.
+
+    :param type standard: A ``Standard`` subclass.
+    :param dict document: Its options, such as ``[standards.isdbt]``.
+    :param str path: Dotted path of the options, for the messages.
+
+    :return: The options, with defaults filled in.
+    :rtype: dict
+
+    :raises ConfigError: If an option is unknown or invalid.
+    """
+    return _check(standard.schema, document,
+                  path or f'standards.{standard.name}')
+
+
 def validate(document):
     """
     Validate and normalise a configuration document.
@@ -175,13 +232,30 @@ def validate(document):
 
     :raises ConfigError: If the document does not match the schema.
     """
-    validator = Validator(SCHEMA)
-    if not validator.validate(deepcopy(document)):
-        raise ConfigError(
-            'invalid configuration:\n  '
-            + '\n  '.join(_format_errors(validator.errors))
-        )
-    normalized = validator.document
+    normalized = _check(SCHEMA, document, '')
+
+    installed = standards.available()
+    named = [('standard', normalized['standard'])] + [
+        (f'standards.{name}', name) for name in normalized['standards']
+    ]
+    for path, name in named:
+        if name not in installed:
+            raise ConfigError(
+                f'{path}: unknown standard {name!r} (installed: '
+                f'{", ".join(installed) or "none"})'
+            )
+    selected = installed[normalized['standard']]
+    sections = normalized['standards']
+    sections.setdefault(selected.name, {})
+    for name in sections:
+        sections[name] = options(installed[name], sections[name])
+
+    core = set(CHANNEL_SCHEMA)
+    for index, channel in enumerate(normalized['channels']):
+        extra = {k: v for k, v in channel.items() if k not in core}
+        channel.update(_check(
+            selected.channel_schema, extra, f'channels.{index}',
+        ))
 
     numbers = [channel['number'] for channel in normalized['channels']]
     duplicated = sorted({n for n in numbers if numbers.count(n) > 1})

@@ -28,7 +28,8 @@ import logging
 import re
 import time
 
-from . import dvb
+from . import frontend as dvb
+from . import standards
 from .transcode import command
 
 log = logging.getLogger(__name__)
@@ -80,7 +81,7 @@ def path_name(number):
     return f'ch-{slug}'
 
 
-def choose_tuner(tuners, frequency, requested='auto'):
+def choose_tuner(tuners, multiplex, requested='auto'):
     """
     Pick the tuner for a channel.
 
@@ -89,7 +90,8 @@ def choose_tuner(tuners, frequency, requested='auto'):
     tuner whose streams were viewed least recently.
 
     :param list tuners: ``Tuner`` objects.
-    :param int frequency: Multiplex of the channel.
+    :param multiplex: Multiplex of the channel.
+    :type multiplex: sintonia.standards.base.Multiplex
     :param requested: ``'auto'`` or an adapter number.
 
     :return: The tuner and whether it has to be retuned.
@@ -100,11 +102,11 @@ def choose_tuner(tuners, frequency, requested='auto'):
     if requested != 'auto':
         for tuner in tuners:
             if tuner.adapter == requested:
-                return tuner, tuner.frequency != frequency
+                return tuner, tuner.multiplex != multiplex
         raise StreamError(f'there is no tuner {requested}', 404)
 
     for tuner in tuners:
-        if tuner.frequency == frequency and tuner.state in (
+        if tuner.multiplex == multiplex and tuner.state in (
             'tuning', 'locked',
         ):
             return tuner, False
@@ -164,11 +166,14 @@ class Tuner:
     One DVB adapter: a frontend and the transport stream it delivers.
 
     :param int adapter: Adapter number.
+    :param standard: The standard to tune with.
+    :type standard: sintonia.standards.base.Standard
     """
 
-    def __init__(self, adapter):
+    def __init__(self, adapter, standard):
         self.adapter = adapter
-        self.frequency = None
+        self.standard = standard
+        self.multiplex = None
         self.state = 'idle'
         self.stats = dict(NO_STATS)
         self.streams = set()
@@ -189,12 +194,12 @@ class Tuner:
         """
         return max((s.last_viewed for s in self.streams), default=0.0)
 
-    async def tune(self, frequency, bandwidth, timeout):
+    async def tune(self, multiplex, timeout):
         """
         Tune to a multiplex and start reading its transport stream.
 
-        :param int frequency: Centre frequency in Hz.
-        :param int bandwidth: Bandwidth in Hz.
+        :param multiplex: What to tune to.
+        :type multiplex: sintonia.standards.base.Multiplex
         :param float timeout: Seconds to wait for the lock.
 
         :raises StreamError: If the frontend does not lock in time.
@@ -202,10 +207,10 @@ class Tuner:
         self._generation += 1
         generation = self._generation
         self._stop_reading()
-        self.reserve(frequency)
+        self.reserve(multiplex)
         try:
             self._frontend.open()
-            self._frontend.tune(frequency, bandwidth)
+            self.standard.tune(self._frontend, multiplex)
         except OSError as e:
             self.state = 'error'
             raise StreamError(f'tuner {self.adapter}: {e.strerror}') from e
@@ -223,8 +228,7 @@ class Tuner:
             if loop.time() > deadline:
                 self.state = 'nolock'
                 raise StreamError(
-                    f'no signal on {frequency / 1e6:.3f} MHz '
-                    f'(tuner {self.adapter})'
+                    f'no signal on {multiplex} (tuner {self.adapter})'
                 )
             await asyncio.sleep(0.02)
 
@@ -238,16 +242,17 @@ class Tuner:
         self._ts = dvb.TransportStream(self.adapter)
         self._ts.open()
         loop.add_reader(self._ts.fileno(), self._fan_out)
-        log.info('tuner %d locked on %d Hz', self.adapter, frequency)
+        log.info('tuner %d locked on %s', self.adapter, multiplex)
 
-    def reserve(self, frequency):
+    def reserve(self, multiplex):
         """
         Mark the tuner as being tuned to a multiplex, before the tuning
         starts, so that concurrent decisions see it as taken.
 
-        :param int frequency: Centre frequency in Hz.
+        :param multiplex: What it will be tuned to.
+        :type multiplex: sintonia.standards.base.Multiplex
         """
-        self.frequency = frequency
+        self.multiplex = multiplex
         self.state = 'tuning'
         self.stats = dict(NO_STATS)
 
@@ -340,7 +345,7 @@ class Tuner:
         """
         self._stop_reading()
         self._frontend.close()
-        self.frequency = None
+        self.multiplex = None
         self.state = 'idle'
         self.stats = dict(NO_STATS)
 
@@ -349,10 +354,12 @@ class Tuner:
         :return: JSON-serialisable state for the UI.
         :rtype: dict
         """
+        mux = self.multiplex
         return {
             'adapter': self.adapter,
             'state': self.state,
-            'frequency': self.frequency,
+            'frequency': mux.frequency if mux else None,
+            'multiplex': mux.label if mux else None,
             'signal_dbm': self.stats['signal_dbm'],
             'cnr_db': self.stats['cnr_db'],
             'errors': self.stats['errors'],
@@ -497,8 +504,12 @@ class Manager:
     def __init__(self, config, mediamtx, adapters):
         self.config = config
         self.mediamtx = mediamtx
+        self.standard = standards.load(config)
         self.channels = {c.number: c for c in config.channels}
-        self.tuners = [Tuner(adapter) for adapter in adapters]
+        self.multiplexes = {
+            c.number: self.standard.multiplex(c) for c in config.channels
+        }
+        self.tuners = [Tuner(adapter, self.standard) for adapter in adapters]
         self.streams = {}
         self._lock = asyncio.Lock()
         self._backoff = {}
@@ -669,9 +680,8 @@ class Manager:
                 return stream
             await self._stop_stream(stream)
 
-        tuner, retune = choose_tuner(
-            self.tuners, channel.frequency, requested,
-        )
+        multiplex = self.multiplexes[number]
+        tuner, retune = choose_tuner(self.tuners, multiplex, requested)
         if retune:
             for other in list(tuner.streams):
                 if not other.prewarm:
@@ -684,10 +694,7 @@ class Manager:
                     })
                 await self._stop_stream(other)
             try:
-                await tuner.tune(
-                    channel.frequency, channel.bandwidth,
-                    self.config.tuners.lock_timeout,
-                )
+                await tuner.tune(multiplex, self.config.tuners.lock_timeout)
             except StreamError:
                 if not tuner.streams:
                     tuner.release()
@@ -797,7 +804,7 @@ class Manager:
         now = time.monotonic()
         timeout = self.config.tuners.lock_timeout
         results = await asyncio.gather(*(
-            tuner.tune(channel.frequency, channel.bandwidth, timeout)
+            tuner.tune(self.multiplexes[channel.number], timeout)
             for tuner, channel in to_tune.items()
         ), return_exceptions=True)
 
@@ -818,7 +825,8 @@ class Manager:
             for channel, tuner in plan:
                 if (channel.number in self.streams
                         or tuner.state != 'locked'
-                        or tuner.frequency != channel.frequency):
+                        or tuner.multiplex
+                        != self.multiplexes[channel.number]):
                     continue
                 stream = Stream(channel, tuner, prewarm=True, thorough=True)
                 try:
@@ -871,7 +879,7 @@ class Manager:
         # after another made neighbours lag seconds behind.
         plan = []
         on_mux = {
-            t.frequency: t for t in self.tuners
+            t.multiplex: t for t in self.tuners
             if t.state in ('tuning', 'locked')
         }
         idle = [t for t in self.tuners if not t.streams and t.state == 'idle']
@@ -886,13 +894,14 @@ class Manager:
             if self._backoff.get(number, 0) > now:
                 continue
             channel = self.channels[number]
-            tuner = on_mux.get(channel.frequency)
+            multiplex = self.multiplexes[number]
+            tuner = on_mux.get(multiplex)
             if tuner is None:
                 if not idle:
                     continue
                 tuner = idle.pop(0)
-                tuner.reserve(channel.frequency)
-                on_mux[channel.frequency] = tuner
+                tuner.reserve(multiplex)
+                on_mux[multiplex] = tuner
                 to_tune[tuner] = channel
             plan.append((channel, tuner))
         return plan, to_tune
