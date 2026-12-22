@@ -39,6 +39,10 @@ lint = [
 [project.scripts]
 sintonia = "sintonia.__main__:main"
 
+# Broadcast standards. Plugins register theirs in this group too.
+[project.entry-points."sintonia.standards"]
+isdbt = "sintonia.standards.isdbt:Isdbt"
+
 [project.urls]
 Homepage = "https://github.com/kuralabs/sintonia"
 Issues = "https://github.com/kuralabs/sintonia/issues"

@@ -9,6 +9,10 @@
 # number broadcast by the network, and the service's index as the minor
 # number (so 'Ch 4 HD' is 6.2, a subchannel of Canal 6).
 
+# The broadcast standard; ISDB-T is the default. It must come before every
+# [table]: TOML puts a key that follows a table in that table.
+standard = 'isdbt'
+
 [server]
 host = '0.0.0.0'
 port = 8080

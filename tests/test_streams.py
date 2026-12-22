@@ -17,6 +17,7 @@ import asyncio
 import pytest
 from objns import Namespace
 
+from sintonia.standards.base import Multiplex
 from sintonia.streams import (
     SETTLE_CLEAN,
     SETTLE_MAX,
@@ -36,9 +37,9 @@ class FakeStream:
 
 
 class FakeTuner:
-    def __init__(self, adapter, frequency=None, state='idle', streams=()):
+    def __init__(self, adapter, multiplex=None, state='idle', streams=()):
         self.adapter = adapter
-        self.frequency = frequency
+        self.multiplex = multiplex
         self.state = state
         self.streams = set(streams)
 
@@ -46,9 +47,9 @@ class FakeTuner:
         return max((s.last_viewed for s in self.streams), default=0.0)
 
 
-MUX_A = 479142857
-MUX_B = 521142857
-MUX_C = 629142857
+MUX_A = Multiplex(479142857, 'UHF 15')
+MUX_B = Multiplex(521142857, 'UHF 22')
+MUX_C = Multiplex(629142857, 'UHF 40')
 
 
 def test_path_name():
@@ -94,6 +95,12 @@ def test_takes_least_recently_viewed_when_full():
     assert choose_tuner([new, old], MUX_C) == (old, True)
 
 
+def test_multiplexes_compare_by_value_not_label():
+    busy = FakeTuner(0, MUX_A, 'locked', [FakeStream()])
+    same = Multiplex(MUX_A.frequency, 'another label')
+    assert choose_tuner([busy, FakeTuner(1)], same) == (busy, False)
+
+
 def test_requested_tuner():
     on_a = FakeTuner(0, MUX_A, 'locked', [FakeStream()])
     other = FakeTuner(1, MUX_B, 'locked', [FakeStream()])
@@ -131,7 +138,7 @@ def packets(count, tei=False):
 
 
 async def test_tuner_settles_on_clean_data():
-    tuner = Tuner(9)
+    tuner = Tuner(9, None)
     now = asyncio.get_running_loop().time()
     tuner._locked_at = now
 
@@ -143,7 +150,7 @@ async def test_tuner_settles_on_clean_data():
 
 
 async def test_tuner_corruption_resets_clean_time():
-    tuner = Tuner(9)
+    tuner = Tuner(9, None)
     tuner._locked_at = asyncio.get_running_loop().time()
     tuner._settle(packets(10))
     tuner._clean_since -= SETTLE_CLEAN
@@ -158,7 +165,7 @@ def test_corrupt_packets():
 
 
 async def test_tuner_error_share():
-    tuner = Tuner(9)
+    tuner = Tuner(9, None)
     assert tuner.take_errors() is None  # not settled yet
     tuner.settled = True
     tuner._packets, tuner._errors = 200, 5
@@ -175,7 +182,7 @@ async def test_tuner_counts_errors_once_settled():
         def read(self):
             return self.data
 
-    tuner = Tuner(9)
+    tuner = Tuner(9, None)
     tuner.settled = True
     tuner._ts = Source(packets(7) + packets(1, tei=True))
     tuner._fan_out()
@@ -185,6 +192,17 @@ async def test_tuner_counts_errors_once_settled():
 
 
 async def test_tuner_settles_after_timeout_anyway():
-    tuner = Tuner(9)
+    tuner = Tuner(9, None)
     tuner._locked_at = asyncio.get_running_loop().time() - SETTLE_MAX
     assert tuner._settle(packets(10, tei=True))
+
+
+def test_tuner_snapshot_reports_the_multiplex():
+    tuner = Tuner(9, None)
+    assert tuner.snapshot()['frequency'] is None
+    tuner.reserve(MUX_B)
+    snapshot = tuner.snapshot()
+    assert (snapshot['frequency'], snapshot['multiplex']) == (
+        521142857, 'UHF 22',
+    )
+    assert snapshot['state'] == 'tuning'

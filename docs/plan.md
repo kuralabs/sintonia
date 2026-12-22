@@ -160,9 +160,11 @@ sintonia/
 ├── examples/costa-rica.toml, nginx.conf, sintonia.sh
 ├── src/sintonia/
 │   ├── __init__.py       __version__
-│   ├── __main__.py       serve | check | health | scan | import
-│   ├── scanner.py si.py  native channel scan, PSI/SI tables
-│   ├── config.py dvb.py tuners.py transcode.py mediamtx.py app.py
+│   ├── __main__.py       serve | check | health | scan | import | standards
+│   ├── scanner.py scan.py native channel scan, channel lists, dvbv5 import
+│   ├── psi.py            sections, CRC, PAT (shared by every standard)
+│   ├── standards/        plugin API (base.py), registry, dvb.py, isdbt.py
+│   ├── config.py frontend.py streams.py transcode.py mediamtx.py app.py
 │   └── data/ui/          index.html, app.js, whep.js, style.css, manifest, icons
 ├── tests/
 └── .github/              workflows/ci.yml, workflows/image.yml, dependabot.yml
@@ -242,6 +244,7 @@ goes through NGINX; WebRTC media reaches clients directly on UDP 8189.
 | 5 | Container + release | **Done**; first tag will be 1.0.0 |
 | 6 | Native channel scan (`sintonia scan`) | **Done** |
 | 7 | Deployment: script, NGINX example, README | **Done** |
+| 8 | Broadcast standards as plugins (`features/multistandard/PLAN.md`) | **Done** on `features/multistandard`, for 1.1 |
 | Later | — | EIT "now playing"; audio track choice in the UI; logos |
 
 ## Measured on hardware (end-to-end, container, headless Chrome)
@@ -261,7 +264,8 @@ goes through NGINX; WebRTC media reaches clients directly on UDP 8189.
   degrades the signal, and a short thin cable between the splitter and
   the card is suspect. Swap it, then compare the signal details and scan
   again.
-- Improvements before the 1.0.0 release.
+- Other standards: DVB-T/T2, then ATSC 1.0, as plugins, "supported but
+  untested" until someone who receives them confirms them.
 - GPU 1 is shared with another GPU workload on the host; NVENC/NVDEC are
   separate engines, but a very large job could exhaust VRAM (~1 GB is
   enough for four streams).

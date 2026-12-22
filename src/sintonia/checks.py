@@ -21,11 +21,11 @@ import re
 import shutil
 import subprocess
 
-from . import dvb
+from . import frontend as dvb
+from . import standards
 
-# ffmpeg 8.0 does not recognise the AAC-LATM audio of some ISDB-Tb
-# services; 8.1 does (see docs/spike.md).
-MIN_FFMPEG = (8, 1)
+# The oldest ffmpeg Sintonía is tested with; standards may need newer.
+MIN_FFMPEG = (8, 0)
 
 NVIDIA_HINT = (
     'Run the container with --gpus all and '
@@ -76,15 +76,18 @@ def ffmpeg_version(output):
     return (int(match[1]), int(match[2])) if match else None
 
 
-def check_adapters(config):
+def check_adapters(config, standard):
     """
     :param config: The whole configuration.
     :type config: objns.Namespace
+    :param standard: The configured standard.
+    :type standard: sintonia.standards.base.Standard
 
     :return: The adapters to use.
     :rtype: list
 
-    :raises CheckError: If there are none, or configured ones are missing.
+    :raises CheckError: If there are none, configured ones are missing, or
+     one cannot receive the standard.
     """
     found = dvb.find_adapters()
     wanted = list(config.tuners.adapters) or found
@@ -99,13 +102,44 @@ def check_adapters(config):
             'configured adapters not found: '
             + ', '.join(f'/dev/dvb/adapter{n}' for n in missing)
         )
+    for adapter in wanted:
+        check_delivery_systems(adapter, standard)
     return wanted
 
 
-def check_ffmpeg(transcode):
+def check_delivery_systems(adapter, standard):
+    """
+    :param int adapter: Adapter number.
+    :param standard: The configured standard.
+    :type standard: sintonia.standards.base.Standard
+
+    :raises CheckError: If the adapter cannot receive the standard. An
+     adapter whose capabilities cannot be read passes: tuning will tell.
+    """
+    frontend = dvb.Frontend(adapter)
+    try:
+        # Read-only works while the server is tuning it.
+        frontend.open(readonly=True)
+        supported = frontend.delivery_systems()
+    except OSError:
+        return
+    finally:
+        frontend.close()
+    if supported and not supported & standard.delivery_systems:
+        names = {v: k for k, v in dvb.SYSTEM_NAMES.items()}
+        raise CheckError(
+            f'tuner {adapter} cannot receive {standard.title}: it supports '
+            + ', '.join(sorted(names.get(s, str(s)) for s in supported))
+            + '. Leave it out with tuners.adapters.'
+        )
+
+
+def check_ffmpeg(transcode, standard):
     """
     :param transcode: The ``transcode`` configuration section.
     :type transcode: objns.Namespace
+    :param standard: The configured standard.
+    :type standard: sintonia.standards.base.Standard
 
     :raises CheckError: If ffmpeg is missing, too old, or cannot use the
      configured hardware.
@@ -120,11 +154,15 @@ def check_ffmpeg(transcode):
     version = ffmpeg_version(output)
     if status != 0:
         raise CheckError(f'{binary} -version failed: {output}')
-    if version is not None and version < MIN_FFMPEG:
+    minimum, reason = MIN_FFMPEG, ''
+    if standard.min_ffmpeg is not None and standard.min_ffmpeg > minimum:
+        minimum = standard.min_ffmpeg
+        reason = f' {standard.min_ffmpeg_reason}' \
+            if standard.min_ffmpeg_reason else ''
+    if version is not None and version < minimum:
         raise CheckError(
             f'{binary} is version {version[0]}.{version[1]}; '
-            f'{MIN_FFMPEG[0]}.{MIN_FFMPEG[1]} or newer is needed to decode '
-            'ISDB-Tb audio.'
+            f'{minimum[0]}.{minimum[1]} or newer is needed{reason}.'
         )
 
     test = [binary, '-hide_banner', '-v', 'error']
@@ -183,7 +221,9 @@ def preflight(config):
 
     :raises CheckError: On the first failing check.
     """
-    adapters = check_adapters(config)
-    check_ffmpeg(config.transcode)
+    standard = standards.load(config)
+    adapters = check_adapters(config, standard)
+    check_ffmpeg(config.transcode, standard)
     check_mediamtx(config.mediamtx)
+    standard.check(config)
     return adapters

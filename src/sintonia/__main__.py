@@ -13,22 +13,25 @@
 # limitations under the License.
 
 """
-Command line: ``sintonia serve``, ``check``, ``health``, ``scan`` and
-``import``.
+Command line: ``sintonia serve``, ``check``, ``health``, ``scan``,
+``import`` and ``standards``.
 """
 
 import argparse
 import logging
 import os
+import shlex
 import sys
 import time
+import tomllib
 from pathlib import Path
 
-from . import __version__
+from objns import Namespace
+
+from . import __version__, standards
 from .checks import CheckError, preflight
-from .config import ConfigError, load
-from .scan import parse, to_channels, to_toml
-from .scanner import DEFAULT_CHANNELS
+from .config import ConfigError, load, options
+from .scan import import_channels, parse, to_toml
 
 DEFAULT_CONFIG = os.environ.get('SINTONIA_CONFIG', '/config/config.toml')
 
@@ -109,12 +112,91 @@ def health(args):
     raise SystemExit(0 if ok else 1)
 
 
+def _value(text):
+    """
+    :param str text: A ``--set`` value: TOML (``true``, ``8``,
+     ``'text'``), or else a bare string.
+
+    :return: The value.
+    """
+    try:
+        return tomllib.loads(f'value = {text}')['value']
+    except tomllib.TOMLDecodeError:
+        return text
+
+
+def _standard(args):
+    """
+    The standard to scan or import with, from ``--standard``, ``--set``
+    and ``--oneseg``.
+
+    :return: The standard, with its options.
+    :rtype: sintonia.standards.base.Standard
+
+    :raises SystemExit: With a message if the standard or an option is
+     unknown or invalid.
+    """
+    try:
+        cls = standards.get(args.standard)
+    except KeyError as e:
+        log.error('%s', e.args[0])
+        raise SystemExit(2) from e
+    document = {}
+    for setting in args.set:
+        key, sep, value = setting.partition('=')
+        if not sep or not key.strip():
+            log.error('--set wants KEY=VALUE, not %r', setting)
+            raise SystemExit(2)
+        document[key.strip()] = _value(value.strip())
+    if args.oneseg:
+        document['oneseg'] = True
+    try:
+        return cls(Namespace(options(cls, document, '--set')))
+    except ConfigError as e:
+        log.error('%s', e)
+        raise SystemExit(2) from e
+
+
+def _option(value):
+    """
+    :return: A ``--set`` value for ``value``.
+    :rtype: str
+    """
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    return str(value)
+
+
+def _command(name, standard, *arguments):
+    """
+    The command that reproduces a channel list, for its header: the
+    standard and its options that are not at their defaults.
+
+    :param str name: ``'scan'`` or ``'import'``.
+    :param standard: The standard used.
+    :type standard: sintonia.standards.base.Standard
+    :param arguments: More arguments, such as ``--channels``.
+
+    :return: A shell command line.
+    :rtype: str
+    """
+    argv = ['sintonia', name, '--standard', standard.name]
+    defaults = options(type(standard), {})
+    for key, default in defaults.items():
+        value = standard.options[key]
+        if value != default:
+            argv += ['--set', f'{key}={_option(value)}']
+    return shlex.join([*argv, *arguments])
+
+
 def scan(args):
     from . import scanner
-    from .dvb import find_adapters
+    from .frontend import find_adapters
 
+    standard = _standard(args)
+    spec = args.channels or standard.default_plan
     try:
-        channels = scanner.parse_channels(args.channels)
+        multiplexes = standard.plan(spec)
     except ValueError as e:
         log.error('%s', e)
         raise SystemExit(2) from e
@@ -126,49 +208,94 @@ def scan(args):
         log.error('no DVB adapters found in /dev/dvb')
         raise SystemExit(1)
 
-    def progress(result):
-        multiplex = result['multiplex']
-        if not result['locked']:
-            log.debug('%s: no signal', scanner.band(result['channel']))
-        elif multiplex is None or multiplex.services is None:
+    def progress(reception):
+        names = reception.tables.names() if reception.tables else []
+        if not reception.locked:
+            log.debug('%s: no signal', reception.multiplex)
+        elif not names:
             log.info('%s: locked, but no service list (signal too weak)',
-                     scanner.describe(result))
+                     scanner.describe(reception))
         else:
-            names = ', '.join(s['name'] for s in multiplex.services.values())
-            log.info('%s: %s', scanner.describe(result), names)
+            log.info('%s: %s', scanner.describe(reception), ', '.join(names))
 
-    log.info('scanning %d RF channels on tuners %s', len(channels),
-             ', '.join(map(str, adapters)))
+    log.info('scanning %d %s multiplexes on tuners %s', len(multiplexes),
+             standard.title, ', '.join(map(str, adapters)))
     started = time.monotonic()
     try:
-        results = scanner.scan(
-            adapters, channels, lock_timeout=args.lock_timeout,
+        receptions = scanner.scan(
+            adapters, standard, multiplexes,
+            lock_timeout=args.lock_timeout,
             tables_timeout=args.tables_timeout, progress=progress,
         )
     except scanner.ScanError as e:
         log.error('%s', e)
         raise SystemExit(1) from e
-    found = scanner.to_channels(results, include_oneseg=args.oneseg)
+    found = scanner.to_channels(standard, receptions)
     log.info('found %d channels in %.0f s', len(found),
              time.monotonic() - started)
     if not found:
         raise SystemExit(1)
     header = (
-        f'Generated by "sintonia scan" on {time.strftime("%Y-%m-%d")}.',
+        f'Generated on {time.strftime("%Y-%m-%d")} with:',
+        f'  {_command("scan", standard, "--channels", spec)}',
+        '',
         'Numbers follow the TV convention: the major number is announced',
         'by the broadcaster. The list order is the Up/Down order. Channels',
         'marked weak may stutter or fail to start.',
     )
-    sys.stdout.write(to_toml(found, header=header))
+    sys.stdout.write(to_toml(found, header=header, standard=standard))
 
 
 def import_(args):
+    standard = _standard(args)
     text = Path(args.file).read_text()
-    channels = to_channels(parse(text), include_oneseg=args.oneseg)
+    try:
+        channels = import_channels(standard, parse(text))
+    except NotImplementedError as e:
+        log.error('%s files cannot be imported yet', standard.title)
+        raise SystemExit(1) from e
     if not channels:
-        log.error('no services found in %s', args.file)
+        log.error('no %s services found in %s', standard.title, args.file)
         raise SystemExit(1)
-    sys.stdout.write(to_toml(channels))
+    header = (
+        'Generated with:',
+        f'  {_command("import", standard, args.file)}',
+        '',
+        'Review the channel numbers: they are guessed from the service',
+        'names.',
+    )
+    sys.stdout.write(to_toml(channels, header=header, standard=standard))
+
+
+def list_standards(args):
+    for name, cls in standards.available().items():
+        default = ' (default)' if name == standards.DEFAULT else ''
+        print(f'{name}: {cls.title}{default}')
+        for option, rule in cls.schema.items():
+            print(f'    {option} = {rule.get("default")!r}')
+
+
+def _standard_arguments(parser):
+    """
+    Add ``--standard``, ``--set`` and ``--oneseg``.
+
+    :param argparse.ArgumentParser parser: A command's parser.
+    """
+    parser.add_argument(
+        '--standard', default=standards.DEFAULT, metavar='NAME',
+        help='broadcast standard (default: %(default)s; see "sintonia '
+        'standards")',
+    )
+    parser.add_argument(
+        '--set', action='append', default=[], metavar='KEY=VALUE',
+        help='an option of the standard, as in [standards.NAME]; '
+        'repeatable',
+    )
+    parser.add_argument(
+        '--oneseg', action='store_true',
+        help='ISDB-T: include one-seg (mobile, low resolution) services; '
+        'the same as --set oneseg=true',
+    )
 
 
 def main(argv=None):
@@ -205,10 +332,11 @@ def main(argv=None):
         'Progress is logged to stderr; redirect stdout to a file. The '
         'tuners must be free: stop the server first.',
     )
+    _standard_arguments(sub)
     sub.add_argument(
-        '--channels', default=DEFAULT_CHANNELS,
-        help='RF channels to scan, such as 14-51 or 18,22,38 '
-        '(default: %(default)s, VHF-high and UHF)',
+        '--channels',
+        help='what to scan, in the standard\'s terms; for ISDB-T, RF '
+        'channels such as 14-51 or 18,22,38 (default: all)',
     )
     sub.add_argument(
         '--adapters',
@@ -222,21 +350,19 @@ def main(argv=None):
         '--tables-timeout', type=float, default=12.0, metavar='SECONDS',
         help='time to wait for the service tables (default: %(default)s)',
     )
-    sub.add_argument(
-        '--oneseg', action='store_true',
-        help='include one-seg (mobile, low resolution) services',
-    )
     sub.set_defaults(function=scan)
 
     sub = commands.add_parser(
         'import', help='convert a dvbv5-scan channel file to [[channels]]',
     )
     sub.add_argument('file', help='dvbv5-scan output file')
-    sub.add_argument(
-        '--oneseg', action='store_true',
-        help='include one-seg (mobile, low resolution) services',
-    )
+    _standard_arguments(sub)
     sub.set_defaults(function=import_)
+
+    sub = commands.add_parser(
+        'standards', help='list the installed broadcast standards',
+    )
+    sub.set_defaults(function=list_standards)
 
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)
