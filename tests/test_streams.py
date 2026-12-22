@@ -53,9 +53,9 @@ MUX_C = Multiplex(629142857, 'UHF 40')
 
 
 def test_path_name():
-    assert path_name('6.1') == 'ch-6-1'
-    assert path_name('Canal 7') == 'ch-canal-7'
-    assert path_name('  15.1  ') == 'ch-15-1'
+    assert path_name('6.1', '1080p60') == 'ch-6-1-1080p60'
+    assert path_name('Canal 7', '480p30') == 'ch-canal-7-480p30'
+    assert path_name('  15.1  ', '720p30') == 'ch-15-1-720p30'
 
 
 def test_reuses_tuner_on_same_multiplex():
@@ -206,3 +206,62 @@ def test_tuner_snapshot_reports_the_multiplex():
         521142857, 'UHF 22',
     )
     assert snapshot['state'] == 'tuning'
+
+
+# Quality profiles
+
+
+def manager(**transcode):
+    from sintonia.config import validate
+    from sintonia.streams import Manager
+
+    channels = [
+        {'number': n, 'name': n, 'frequency': f, 'service_id': 1}
+        for n, f in (('4.1', 545142857), ('6.1', 521142857),
+                     ('7.1', 521142857), ('15.1', 479142857))
+    ]
+    config = validate({'transcode': transcode, 'channels': channels})
+    return Manager(config, None, [0, 1, 2, 3])
+
+
+class Watched:
+    def __init__(self, manager, number, profile, tuner):
+        self.channel = manager.channels[number]
+        self.profile = profile
+        self.key = (number, profile)
+        self.tuner = tuner
+        self.viewers = 1
+        self.prewarm = False
+        self.last_viewed = 0.0
+
+
+async def test_watch_refuses_profiles_not_offered():
+    streams = manager(profiles=['480p30', '720p30'],
+                      defaults={'desktop': '720p30', 'phone': '480p30'})
+    with pytest.raises(StreamError) as info:
+        await streams.watch('6.1', profile='1080p60')
+    assert info.value.status == 400
+
+
+async def test_neighbours_are_warmed_at_the_viewers_profile():
+    streams = manager()
+    first, second = streams.tuners[:2]
+    first.reserve(streams.multiplexes['6.1'])
+    second.reserve(streams.multiplexes['15.1'])
+    for watched in (Watched(streams, '6.1', '1080p60', first),
+                    Watched(streams, '15.1', '480p30', second)):
+        streams.streams[watched.key] = watched
+    plan, to_tune = await streams._plan_prewarm()
+    # 6.1 and 15.1 are watched; 4.1 and 7.1 are next to both (the list
+    # wraps around), and are warmed at both viewers' profiles.
+    assert sorted(key for key, _ in plan) == [
+        ('4.1', '1080p60'), ('4.1', '480p30'),
+        ('7.1', '1080p60'), ('7.1', '480p30'),
+    ]
+    # Both profiles of a multiplex share one tuner, and 7.1, on the
+    # multiplex of 6.1, uses the tuner already on it.
+    tuners = {key: tuner for key, tuner in plan}
+    assert tuners[('4.1', '1080p60')] is tuners[('4.1', '480p30')]
+    assert tuners[('7.1', '480p30')] is first
+    assert tuners[('7.1', '1080p60')] is first
+    assert list(to_tune.values()) == [('4.1', '1080p60')]

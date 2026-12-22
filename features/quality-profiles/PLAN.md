@@ -152,3 +152,28 @@ phone = '720p30'
 - `720p60` dropped; `transcode.output` and `transcode.video_bitrate`
   removed.
 - Defaults per platform (`desktop`, `phone`).
+
+## Implementation notes
+
+- **Frame-rate cap** is `-fpsmax 30000/1001` or `60000/1001`, the NTSC
+  rates broadcasts use: a cap of exactly 30 thinned 29.97 fps sources.
+  Checked with jellyfin-ffmpeg 8.1.3 on captures: an interlaced 29.97 fps
+  source and a progressive 60 fps one give 29.97 or 59.94 fps, and
+  854×480, 1280×720 or 1920×1080, with NVENC and libx264.
+- **Paths** are `ch-<number>-<profile>`; streams carry a `key`,
+  `(number, profile)`, used by the manager, the back-off and pre-warming.
+  The tuner snapshot lists each channel once.
+- **Pre-warming** warms each anchor's neighbours at the anchor's profile:
+  two viewers at different profiles warm both. A viewer who switches
+  profile leaves the old profile's streams to the idle timeout, like a
+  channel change.
+- **Phone detection**: `navigator.userAgentData.mobile`, or no fine
+  pointer at all; otherwise a coarse primary pointer and no fine one.
+- **Menu** is `position: fixed` and placed by script against the viewport,
+  above the gear or, without room (phones in portrait), below it. While
+  the "Tap to turn the sound on" hint hides the speaker button, the gear
+  takes its place on desktops and hides on phones (the hint covers it).
+- The text key is `profile`: `quality` already names the signal levels.
+- **Not done**: an NVENC session budget. Two profiles on four tuners with
+  pre-warming reach about 8 sessions; the limit is 12 on current GeForce
+  drivers. A cap on pre-warmed streams can come later if needed.

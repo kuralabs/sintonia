@@ -66,11 +66,11 @@ class FakeManager:
     def unsubscribe(self, queue):
         pass
 
-    async def watch(self, number, tuner='auto'):
+    async def watch(self, number, tuner='auto', profile=None):
         if number == '9.9':
             raise StreamError('unknown channel 9.9', 404)
-        self.watched.append((number, tuner))
-        return f'ch-{number.replace(".", "-")}'
+        self.watched.append((number, tuner, profile))
+        return f'ch-{number.replace(".", "-")}-{profile or "1080p60"}'
 
 
 @pytest.fixture
@@ -96,6 +96,8 @@ def test_config(client):
         {'number': '15.1', 'name': '15-UCR HD'},
     ]
     assert body['tuners'] == [0, 1]
+    assert body['profiles'] == ['480p30', '720p30', '1080p30', '1080p60']
+    assert body['defaults'] == {'desktop': '1080p60', 'phone': '720p30'}
 
 
 def test_ui_is_served(client):
@@ -107,11 +109,16 @@ def test_ui_is_served(client):
 
 def test_watch(client, manager):
     response = client.post('/api/watch', json={'channel': '6.1'})
-    assert response.json() == {'path': 'ch-6-1', 'whep': '/whep/ch-6-1'}
-    assert manager.watched == [('6.1', 'auto')]
+    assert response.json() == {
+        'path': 'ch-6-1-1080p60', 'whep': '/whep/ch-6-1-1080p60',
+    }
+    assert manager.watched == [('6.1', 'auto', None)]
 
     client.post('/api/watch', json={'channel': '15.1', 'tuner': 1})
-    assert manager.watched[-1] == ('15.1', 1)
+    assert manager.watched[-1] == ('15.1', 1, None)
+
+    client.post('/api/watch', json={'channel': '15.1', 'profile': '480p30'})
+    assert manager.watched[-1] == ('15.1', 'auto', '480p30')
 
 
 @pytest.mark.parametrize('body', [
@@ -148,7 +155,7 @@ def test_whep_proxy(client):
             return httpx.Response(
                 201, content=b'v=0 answer',
                 headers={'Content-Type': 'application/sdp',
-                         'Location': '/ch-6-1/whep/abc-123'},
+                         'Location': '/ch-6-1-720p30/whep/abc-123'},
             )
         return httpx.Response(200)
 
@@ -156,18 +163,18 @@ def test_whep_proxy(client):
         transport=httpx.MockTransport(upstream),
     )
     response = client.post(
-        '/whep/ch-6-1', content=b'v=0 offer',
+        '/whep/ch-6-1-720p30', content=b'v=0 offer',
         headers={'Content-Type': 'application/sdp'},
     )
     assert response.status_code == 201
     assert response.content == b'v=0 answer'
-    assert response.headers['location'] == '/whep/ch-6-1/abc-123'
-    assert seen == {'url': 'http://127.0.0.1:8889/ch-6-1/whep',
+    assert response.headers['location'] == '/whep/ch-6-1-720p30/abc-123'
+    assert seen == {'url': 'http://127.0.0.1:8889/ch-6-1-720p30/whep',
                     'body': b'v=0 offer'}
 
-    response = client.delete('/whep/ch-6-1/abc-123')
+    response = client.delete('/whep/ch-6-1-720p30/abc-123')
     assert response.status_code == 200
-    assert seen['url'] == 'http://127.0.0.1:8889/ch-6-1/whep/abc-123'
+    assert seen['url'] == 'http://127.0.0.1:8889/ch-6-1-720p30/whep/abc-123'
 
 
 def test_whep_proxy_refuses_unknown_paths(client):

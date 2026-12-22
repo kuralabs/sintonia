@@ -31,7 +31,12 @@ def test_defaults():
     assert config.tuners.adapters == []
     assert config.tuners.prewarm is True
     assert config.transcode.hwaccel == 'nvidia'
-    assert config.transcode.output == '1080p60'
+    assert list(config.transcode.profiles) == [
+        '480p30', '720p30', '1080p30', '1080p60',
+    ]
+    assert config.transcode.defaults.desktop == '1080p60'
+    assert config.transcode.defaults.phone == '720p30'
+    assert config.transcode.bitrates['480p30'] == '1.5M'
     assert config.transcode.audio_normalize is True
     assert config.channels[0].name == 'Canal 6 HD'
     assert config.channels[0].bandwidth == 6000000
@@ -77,11 +82,39 @@ def test_rejects_duplicated_adapters():
 
 
 def test_bitrate_format():
-    with pytest.raises(ConfigError, match='video_bitrate'):
+    with pytest.raises(ConfigError, match='bitrates.480p30'):
         validate({
-            'transcode': {'video_bitrate': 'fast'},
+            'transcode': {'bitrates': {'480p30': 'fast'}},
             'channels': [CHANNEL],
         })
+
+
+@pytest.mark.parametrize('transcode, message', [
+    ({'output': '1080p60'}, 'transcode.output: unknown field'),
+    ({'video_bitrate': '8M'}, 'transcode.video_bitrate: unknown field'),
+    ({'profiles': ['720p60']}, 'unallowed value 720p60'),
+    ({'profiles': []}, 'min length is 1'),
+    ({'bitrates': {'720p60': '1M'}}, 'bitrates.720p60: unknown field'),
+    ({'profiles': ['720p30', '720p30'],
+      'defaults': {'desktop': '720p30', 'phone': '720p30'}},
+     'lists a profile twice'),
+    ({'profiles': ['480p30']},
+     r'defaults.desktop: 1080p60 is not in transcode.profiles \(480p30\)'),
+])
+def test_profile_errors(transcode, message):
+    with pytest.raises(ConfigError, match=message):
+        validate({'transcode': transcode, 'channels': [CHANNEL]})
+
+
+def test_fewer_profiles():
+    config = validate({
+        'transcode': {
+            'profiles': ['480p30', '720p30'],
+            'defaults': {'desktop': '720p30', 'phone': '480p30'},
+        },
+        'channels': [CHANNEL],
+    })
+    assert list(config.transcode.profiles) == ['480p30', '720p30']
 
 
 def test_load(tmp_path):

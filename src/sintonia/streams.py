@@ -68,17 +68,18 @@ class StreamError(Exception):
         self.status = status
 
 
-def path_name(number):
+def path_name(number, profile):
     """
-    MediaMTX path for a channel number.
+    MediaMTX path for a channel at a quality profile.
 
     :param str number: Channel number, such as ``'6.1'``.
+    :param str profile: Quality profile, such as ``'1080p60'``.
 
-    :return: A URL-safe path name, such as ``'ch-6-1'``.
+    :return: A URL-safe path name, such as ``'ch-6-1-1080p60'``.
     :rtype: str
     """
     slug = re.sub(r'[^a-z0-9]+', '-', number.lower()).strip('-')
-    return f'ch-{slug}'
+    return f'ch-{slug}-{profile}'
 
 
 def choose_tuner(tuners, multiplex, requested='auto'):
@@ -363,30 +364,36 @@ class Tuner:
             'signal_dbm': self.stats['signal_dbm'],
             'cnr_db': self.stats['cnr_db'],
             'errors': self.stats['errors'],
-            'channels': sorted(s.channel.number for s in self.streams),
+            'channels': sorted({s.channel.number for s in self.streams}),
         }
 
 
 class Stream:
     """
-    One channel transcoded by ffmpeg and published to MediaMTX.
+    One channel transcoded by ffmpeg at one quality profile, and published
+    to MediaMTX.
 
     :param channel: The channel configuration.
     :type channel: objns.Namespace
+    :param str profile: Quality profile.
     :param Tuner tuner: The tuner carrying its multiplex.
     :param bool prewarm: Started ahead of a viewer.
     :param bool thorough: Probe the input longer before starting.
     """
 
-    def __init__(self, channel, tuner, prewarm=False, thorough=False):
+    def __init__(self, channel, profile, tuner, prewarm=False,
+                 thorough=False):
         self.channel = channel
+        self.profile = profile
+        #: Key of the stream in ``Manager.streams``.
+        self.key = (channel.number, profile)
         self.tuner = tuner
         self.prewarm = prewarm
         self.thorough = thorough
         # A viewer's request is waiting on this stream; the monitor leaves
         # its failures to that request.
         self.pending = False
-        self.path = path_name(channel.number)
+        self.path = path_name(channel.number, profile)
         self.state = 'starting'
         self.viewers = 0
         now = time.monotonic()
@@ -408,8 +415,8 @@ class Stream:
         :raises StreamError: If ffmpeg cannot be started.
         """
         argv = command(
-            transcode, self.channel.service_id, self.channel.audio, url,
-            thorough=self.thorough,
+            transcode, self.profile, self.channel.service_id,
+            self.channel.audio, url, thorough=self.thorough,
         )
         try:
             self._process = await asyncio.create_subprocess_exec(
@@ -427,8 +434,10 @@ class Stream:
     async def _log_stderr(self):
         while line := await self._process.stderr.readline():
             self.last_error = line.decode(errors='replace').rstrip()
-            log.warning('ffmpeg %s: %s', self.channel.number,
-                        self.last_error)
+            log.warning('ffmpeg %s: %s', self, self.last_error)
+
+    def __str__(self):
+        return f'{self.channel.number} ({self.profile})'
 
     @property
     def alive(self):
@@ -481,6 +490,7 @@ class Stream:
         """
         return {
             'number': self.channel.number,
+            'profile': self.profile,
             'path': self.path,
             'tuner': self.tuner.adapter,
             'state': self.state,
@@ -588,12 +598,14 @@ class Manager:
 
     # Watching -------------------------------------------------------------
 
-    async def watch(self, number, tuner='auto'):
+    async def watch(self, number, tuner='auto', profile=None):
         """
         Make a channel available to a viewer.
 
         :param str number: Channel number.
         :param tuner: ``'auto'`` or an adapter number.
+        :param str profile: Quality profile; ``None`` for the desktop
+         default.
 
         :return: The MediaMTX path of the channel.
         :rtype: str
@@ -602,12 +614,17 @@ class Manager:
         """
         if number not in self.channels:
             raise StreamError(f'unknown channel {number}', 404)
+        transcode = self.config.transcode
+        profile = profile or transcode.defaults.desktop
+        if profile not in transcode.profiles:
+            raise StreamError(f'profile {profile} is not offered', 400)
+        key = (number, profile)
         # A fast probe first; if ffmpeg gives up (weak signal, corrupt
         # packets right after tuning), once more with a longer probe.
         for thorough in (False, True):
             async with self._lock:
                 stream = await self._ensure(
-                    number, tuner, prewarm=False, thorough=thorough,
+                    key, tuner, prewarm=False, thorough=thorough,
                 )
                 stream.pending = True
             self._publish_state()
@@ -617,12 +634,12 @@ class Manager:
             except StreamError as e:
                 log.warning('%s', e)
                 async with self._lock:
-                    if self.streams.get(number) is stream:
+                    if self.streams.get(key) is stream:
                         # Keep the tuner: the retry uses the same multiplex.
                         await self._stop_stream(stream, release=False)
                 if stream.thorough or stream.alive:
                     break
-                log.info('retrying %s with a longer probe', number)
+                log.info('retrying %s with a longer probe', stream)
             finally:
                 stream.pending = False
         async with self._lock:
@@ -652,14 +669,10 @@ class Manager:
                 return
             if not stream.alive:
                 reason = stream.last_error or 'ffmpeg exited'
-                raise StreamError(
-                    f'channel {stream.channel.number} failed: {reason}'
-                )
-        raise StreamError(
-            f'channel {stream.channel.number} did not start in time'
-        )
+                raise StreamError(f'channel {stream} failed: {reason}')
+        raise StreamError(f'channel {stream} did not start in time')
 
-    async def _ensure(self, number, requested, prewarm, thorough=None):
+    async def _ensure(self, key, requested, prewarm, thorough=None):
         """
         Get a stream for a channel running, retuning a tuner if needed.
         Must be called with the lock held. Pre-warmed streams probe
@@ -667,8 +680,9 @@ class Manager:
         """
         if thorough is None:
             thorough = prewarm
+        number, profile = key
         channel = self.channels[number]
-        stream = self.streams.get(number)
+        stream = self.streams.get(key)
         if stream is not None:
             wrong_tuner = (
                 requested != 'auto' and stream.tuner.adapter != requested
@@ -687,6 +701,7 @@ class Manager:
                 if not other.prewarm:
                     self._emit('notice', {
                         'channel': other.channel.number,
+                        'profile': other.profile,
                         'message': (
                             f'Tuner {tuner.adapter} was taken for channel '
                             f'{number}'
@@ -700,13 +715,14 @@ class Manager:
                     tuner.release()
                 raise
 
-        stream = Stream(channel, tuner, prewarm=prewarm, thorough=thorough)
+        stream = Stream(channel, profile, tuner, prewarm=prewarm,
+                        thorough=thorough)
         await stream.start(
             self.config.transcode, self.mediamtx.rtsp_url(stream.path),
         )
-        self.streams[number] = stream
+        self.streams[key] = stream
         log.info(
-            'started %s%s on tuner %d', number,
+            'started %s%s on tuner %d', stream,
             ' (pre-warm)' if prewarm else '', tuner.adapter,
         )
         return stream
@@ -720,11 +736,11 @@ class Manager:
         :param bool release: Release the tuner when it becomes unused.
         """
         await stream.stop()
-        if self.streams.get(stream.channel.number) is stream:
-            del self.streams[stream.channel.number]
+        if self.streams.get(stream.key) is stream:
+            del self.streams[stream.key]
         if release and not stream.tuner.streams:
             stream.tuner.release()
-        log.info('stopped %s', stream.channel.number)
+        log.info('stopped %s', stream)
 
     # Monitor --------------------------------------------------------------
 
@@ -761,13 +777,10 @@ class Manager:
                 if not stream.alive:
                     if stream.pending:
                         continue
-                    log.warning('ffmpeg for %s exited',
-                                stream.channel.number)
+                    log.warning('ffmpeg for %s exited', stream)
                     quick = now - stream.started < CRASH_WINDOW
                     if quick:
-                        self._backoff[stream.channel.number] = (
-                            now + PREWARM_BACKOFF
-                        )
+                        self._backoff[stream.key] = now + PREWARM_BACKOFF
                     await self._stop_stream(stream)
                     if not quick and not stream.prewarm:
                         await self._restart(stream)
@@ -782,10 +795,9 @@ class Manager:
 
     async def _restart(self, stream):
         try:
-            await self._ensure(stream.channel.number, 'auto', prewarm=False)
+            await self._ensure(stream.key, 'auto', prewarm=False)
         except StreamError as e:
-            log.warning('restart of %s failed: %s',
-                        stream.channel.number, e)
+            log.warning('restart of %s failed: %s', stream, e)
 
     async def _prewarm(self):
         """
@@ -804,43 +816,43 @@ class Manager:
         now = time.monotonic()
         timeout = self.config.tuners.lock_timeout
         results = await asyncio.gather(*(
-            tuner.tune(self.multiplexes[channel.number], timeout)
-            for tuner, channel in to_tune.items()
+            tuner.tune(self.multiplexes[key[0]], timeout)
+            for tuner, key in to_tune.items()
         ), return_exceptions=True)
 
         async with self._lock:
             outcomes = zip(to_tune.items(), results, strict=True)
-            for (tuner, channel), result in outcomes:
+            for (tuner, key), result in outcomes:
                 if getattr(result, 'status', None) == 409:
                     # A viewer took and retuned this tuner meanwhile: it is
                     # theirs now, leave it alone.
                     continue
                 if isinstance(result, Exception):
-                    log.info('pre-warm of %s skipped: %s',
-                             channel.number, result)
-                    self._backoff[channel.number] = now + PREWARM_BACKOFF
+                    log.info('pre-warm of %s (%s) skipped: %s', *key,
+                             result)
+                    self._backoff[key] = now + PREWARM_BACKOFF
                     if not tuner.streams:
                         tuner.release()
 
-            for channel, tuner in plan:
-                if (channel.number in self.streams
+            for key, tuner in plan:
+                number, profile = key
+                if (key in self.streams
                         or tuner.state != 'locked'
-                        or tuner.multiplex
-                        != self.multiplexes[channel.number]):
+                        or tuner.multiplex != self.multiplexes[number]):
                     continue
-                stream = Stream(channel, tuner, prewarm=True, thorough=True)
+                stream = Stream(self.channels[number], profile, tuner,
+                                prewarm=True, thorough=True)
                 try:
                     await stream.start(
                         self.config.transcode,
                         self.mediamtx.rtsp_url(stream.path),
                     )
                 except StreamError as e:
-                    log.warning('pre-warm of %s failed: %s',
-                                channel.number, e)
+                    log.warning('pre-warm of %s failed: %s', stream, e)
                     continue
-                self.streams[channel.number] = stream
-                log.info('started %s (pre-warm) on tuner %d',
-                         channel.number, tuner.adapter)
+                self.streams[key] = stream
+                log.info('started %s (pre-warm) on tuner %d', stream,
+                         tuner.adapter)
 
     async def _plan_prewarm(self):
         """
@@ -848,30 +860,31 @@ class Manager:
         pre-warmed streams no longer wanted, and reserve the tuners to tune.
         Must be called with the lock held.
 
-        :return: ``(channel, tuner)`` pairs, and the tuners to tune mapped to
-         the channel that needs them.
+        :return: ``((channel number, profile), tuner)`` pairs, and the
+         tuners to tune mapped to the stream that needs them.
         :rtype: tuple
         """
         now = time.monotonic()
-        # Anchors: channels being watched, or just asked for.
+        # Anchors: channels being watched, or just asked for. Neighbours
+        # are warmed at the anchor's profile.
         watched = [
-            s.channel.number for s in self.streams.values()
+            s.key for s in self.streams.values()
             if s.viewers
             or (not s.prewarm and now - s.last_viewed < ANCHOR_GRACE)
         ]
         wanted = []
-        for number in watched:
+        for number, profile in watched:
             for neighbour in neighbours(self.config.channels, number):
-                if neighbour not in watched and neighbour not in wanted:
-                    wanted.append(neighbour)
+                key = (neighbour, profile)
+                if key not in watched and key not in wanted:
+                    wanted.append(key)
 
         for stream in list(self.streams.values()):
-            number = stream.channel.number
-            if number in wanted and not stream.viewers:
+            if stream.key in wanted and not stream.viewers:
                 # A channel just left, next to the current one: keep it
                 # warm instead of letting it idle out.
                 stream.prewarm = True
-            elif stream.prewarm and number not in wanted:
+            elif stream.prewarm and stream.key not in wanted:
                 await self._stop_stream(stream)
 
         # Plan with spare capacity only: a tuner already on the multiplex,
@@ -888,13 +901,12 @@ class Manager:
             self._backoff = {
                 n: until for n, until in self._backoff.items() if until > now
             }
-        for number in wanted:
-            if number in self.streams:
+        for key in wanted:
+            if key in self.streams:
                 continue
-            if self._backoff.get(number, 0) > now:
+            if self._backoff.get(key, 0) > now:
                 continue
-            channel = self.channels[number]
-            multiplex = self.multiplexes[number]
+            multiplex = self.multiplexes[key[0]]
             tuner = on_mux.get(multiplex)
             if tuner is None:
                 if not idle:
@@ -902,6 +914,6 @@ class Manager:
                 tuner = idle.pop(0)
                 tuner.reserve(multiplex)
                 on_mux[multiplex] = tuner
-                to_tune[tuner] = channel
-            plan.append((channel, tuner))
+                to_tune[tuner] = key
+            plan.append((key, tuner))
         return plan, to_tune

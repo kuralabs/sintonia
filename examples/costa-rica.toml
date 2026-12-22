@@ -28,10 +28,14 @@ hwaccel = 'nvidia'
 # GPU here: a container given a single GPU other than GPU 0 cannot use
 # NVENC.
 gpu = 0
-output = '1080p60'
-video_bitrate = '8M'
 # Costa Rican channels differ by more than 10 LU in loudness.
 audio_normalize = true
+
+# Quality profiles viewers choose from with the gear button, and the one a
+# new viewer starts with.
+[transcode.defaults]
+desktop = '1080p60'
+phone = '720p30'
 
 
 [[channels]]

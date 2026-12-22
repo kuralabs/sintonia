@@ -126,14 +126,42 @@ example.
 | `transcode.hwaccel` | `'nvidia'` | `'nvidia'`, `'vaapi'`, `'qsv'` or `'none'` |
 | `transcode.gpu` | `0` | NVIDIA GPU index |
 | `transcode.vaapi_device` | `'/dev/dri/renderD128'` | VAAPI and QSV device |
-| `transcode.output` | `'1080p60'` | `'1080p60'`, `'1080p30'` or `'720p60'` |
-| `transcode.video_bitrate` | `'8M'` | |
+| `transcode.profiles` | all four | Quality profiles viewers can choose (see below) |
+| `transcode.defaults.desktop` | `'1080p60'` | Profile for a new viewer on a computer |
+| `transcode.defaults.phone` | `'720p30'` | Profile for a new viewer on a phone or tablet |
+| `transcode.bitrates.<profile>` | see below | Video bitrate of a profile |
 | `transcode.audio_normalize` | `true` | Even out loudness between channels |
 | `mediamtx.webrtc_udp_port` | `8189` | UDP port the video reaches clients on |
 | `mediamtx.webrtc_hosts` | `[]` | Extra addresses to offer clients (see below) |
 | `streams.idle_timeout` | `30` | Seconds without viewers before a channel stops |
 | `standard` | `'isdbt'` | Broadcast standard; must come before every `[table]` |
 | `standards.isdbt.oneseg` | `false` | Scan and import: offer one-seg services |
+
+Each viewer chooses a quality profile with the gear button; it is
+remembered per browser. A profile is an upper bound: a smaller source is
+not upscaled, and a 30 fps profile keeps 30 fps sources as they are.
+
+| Profile | Menu | Size | Frame rate | Bitrate |
+|---|---|---|---|---|
+| `480p30` | SD | 854×480 | 30 | `'1.5M'` |
+| `720p30` | HD | 1280×720 | 30 | `'3M'` |
+| `1080p30` | Full HD | 1920×1080 | 30 | `'5M'` |
+| `1080p60` | Full HD 60 | 1920×1080 | 60 | `'8M'` |
+
+Each channel watched at a profile is one encode, so two viewers on one
+channel at different profiles cost two. GeForce cards allow 12 NVENC
+sessions at once (driver 591.44 or later; 8 before), pre-warmed neighbours
+included. Listing fewer profiles saves sessions; with one, the gear is
+hidden:
+
+```toml
+[transcode]
+profiles = ['720p30', '1080p60']
+
+[transcode.defaults]
+desktop = '1080p60'
+phone = '720p30'
+```
 
 Each channel has a `number`, a `name`, the multiplex `frequency` in Hz and
 the `service_id`; the scan fills them in. `sintonia import channels.conf`
@@ -257,6 +285,7 @@ use the DNS challenge, which needs no inbound connection.
 | Fullscreen | F, double-click, or the corner button | Corner button |
 | Show / hide the channel list | P, or the top-right button | Top-right button |
 | Mute / sound on | M, or the speaker button | Speaker button |
+| Quality | Q, or the gear button; Up / Down and Enter in the menu | Gear button |
 | Signal details | I, or click the signal row | Tap the signal row |
 
 Tuners are chosen automatically: a tuner already on the right multiplex,
