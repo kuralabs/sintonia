@@ -30,7 +30,7 @@ import time
 
 from . import frontend as dvb
 from . import standards
-from .transcode import command
+from .transcode import command, offered
 
 log = logging.getLogger(__name__)
 
@@ -68,18 +68,19 @@ class StreamError(Exception):
         self.status = status
 
 
-def path_name(number, profile):
+def path_name(number, profile, codec):
     """
-    MediaMTX path for a channel at a quality profile.
+    MediaMTX path for a channel at a quality profile and codec.
 
     :param str number: Channel number, such as ``'6.1'``.
     :param str profile: Quality profile, such as ``'1080p60'``.
+    :param str codec: Video codec, such as ``'av1'``.
 
-    :return: A URL-safe path name, such as ``'ch-6-1-1080p60'``.
+    :return: A URL-safe path name, such as ``'ch-6-1-1080p60-av1'``.
     :rtype: str
     """
     slug = re.sub(r'[^a-z0-9]+', '-', number.lower()).strip('-')
-    return f'ch-{slug}-{profile}'
+    return f'ch-{slug}-{profile}-{codec}'
 
 
 def choose_tuner(tuners, multiplex, requested='auto'):
@@ -370,30 +371,34 @@ class Tuner:
 
 class Stream:
     """
-    One channel transcoded by ffmpeg at one quality profile, and published
-    to MediaMTX.
+    One channel transcoded by ffmpeg at one quality profile and codec, and
+    published to MediaMTX.
 
     :param channel: The channel configuration.
     :type channel: objns.Namespace
     :param str profile: Quality profile.
+    :param str codec: Video codec.
     :param Tuner tuner: The tuner carrying its multiplex.
     :param bool prewarm: Started ahead of a viewer.
     :param bool thorough: Probe the input longer before starting.
     """
 
-    def __init__(self, channel, profile, tuner, prewarm=False,
+    def __init__(self, channel, profile, codec, tuner, prewarm=False,
                  thorough=False):
         self.channel = channel
         self.profile = profile
+        self.codec = codec
+        #: Encoded on the CPU (known once started).
+        self.cpu = False
         #: Key of the stream in ``Manager.streams``.
-        self.key = (channel.number, profile)
+        self.key = (channel.number, profile, codec)
         self.tuner = tuner
         self.prewarm = prewarm
         self.thorough = thorough
         # A viewer's request is waiting on this stream; the monitor leaves
         # its failures to that request.
         self.pending = False
-        self.path = path_name(channel.number, profile)
+        self.path = path_name(channel.number, profile, codec)
         self.state = 'starting'
         self.viewers = 0
         now = time.monotonic()
@@ -415,9 +420,10 @@ class Stream:
         :raises StreamError: If ffmpeg cannot be started.
         """
         argv = command(
-            transcode, self.profile, self.channel.service_id,
+            transcode, self.profile, self.codec, self.channel.service_id,
             self.channel.audio, url, thorough=self.thorough,
         )
+        self.cpu = transcode.codecs[self.codec].encode == 'software'
         try:
             self._process = await asyncio.create_subprocess_exec(
                 *argv,
@@ -437,7 +443,7 @@ class Stream:
             log.warning('ffmpeg %s: %s', self, self.last_error)
 
     def __str__(self):
-        return f'{self.channel.number} ({self.profile})'
+        return f'{self.channel.number} ({self.profile} {self.codec})'
 
     @property
     def alive(self):
@@ -491,6 +497,8 @@ class Stream:
         return {
             'number': self.channel.number,
             'profile': self.profile,
+            'codec': self.codec,
+            'cpu': self.cpu,
             'path': self.path,
             'tuner': self.tuner.adapter,
             'state': self.state,
@@ -598,7 +606,7 @@ class Manager:
 
     # Watching -------------------------------------------------------------
 
-    async def watch(self, number, tuner='auto', profile=None):
+    async def watch(self, number, tuner='auto', profile=None, codec=None):
         """
         Make a channel available to a viewer.
 
@@ -606,6 +614,8 @@ class Manager:
         :param tuner: ``'auto'`` or an adapter number.
         :param str profile: Quality profile; ``None`` for the desktop
          default.
+        :param str codec: Video codec; ``None`` for the fallback codec, or
+         the last one offered.
 
         :return: The MediaMTX path of the channel.
         :rtype: str
@@ -618,7 +628,11 @@ class Manager:
         profile = profile or transcode.defaults.desktop
         if profile not in transcode.profiles:
             raise StreamError(f'profile {profile} is not offered', 400)
-        key = (number, profile)
+        codecs = offered(transcode)
+        codec = codec or codecs[-1]
+        if codec not in codecs:
+            raise StreamError(f'codec {codec} is not offered', 400)
+        key = (number, profile, codec)
         # A fast probe first; if ffmpeg gives up (weak signal, corrupt
         # packets right after tuning), once more with a longer probe.
         for thorough in (False, True):
@@ -680,7 +694,7 @@ class Manager:
         """
         if thorough is None:
             thorough = prewarm
-        number, profile = key
+        number, profile, codec = key
         channel = self.channels[number]
         stream = self.streams.get(key)
         if stream is not None:
@@ -694,6 +708,7 @@ class Manager:
                 return stream
             await self._stop_stream(stream)
 
+        await self._make_room(prewarm)
         multiplex = self.multiplexes[number]
         tuner, retune = choose_tuner(self.tuners, multiplex, requested)
         if retune:
@@ -702,6 +717,7 @@ class Manager:
                     self._emit('notice', {
                         'channel': other.channel.number,
                         'profile': other.profile,
+                        'codec': other.codec,
                         'message': (
                             f'Tuner {tuner.adapter} was taken for channel '
                             f'{number}'
@@ -715,7 +731,7 @@ class Manager:
                     tuner.release()
                 raise
 
-        stream = Stream(channel, profile, tuner, prewarm=prewarm,
+        stream = Stream(channel, profile, codec, tuner, prewarm=prewarm,
                         thorough=thorough)
         await stream.start(
             self.config.transcode, self.mediamtx.rtsp_url(stream.path),
@@ -726,6 +742,36 @@ class Manager:
             ' (pre-warm)' if prewarm else '', tuner.adapter,
         )
         return stream
+
+    async def _make_room(self, prewarm):
+        """
+        Keep the streams within ``transcode.max_streams`` before starting
+        one: a viewer's stream stops a pre-warmed one if needed. Must be
+        called with the lock held.
+
+        :param bool prewarm: The stream to start is a pre-warm.
+
+        :raises StreamError: If there is no room.
+        """
+        limit = self.config.transcode.max_streams
+        if len(self.streams) < limit:
+            return
+        if not prewarm:
+            # The pre-warmed stream started longest ago, and still unwatched.
+            spare = sorted(
+                (s for s in self.streams.values()
+                 if s.prewarm and not s.viewers and not s.pending),
+                key=lambda s: s.started,
+            )
+            if spare:
+                log.info('stopping %s to make room (%d streams at most)',
+                         spare[0], limit)
+                await self._stop_stream(spare[0])
+                return
+        raise StreamError(
+            f'Too many streams: {limit} are running, the most allowed '
+            '(transcode.max_streams).', 503,
+        )
 
     async def _stop_stream(self, stream, release=True):
         """
@@ -835,12 +881,14 @@ class Manager:
                         tuner.release()
 
             for key, tuner in plan:
-                number, profile = key
+                number, profile, codec = key
                 if (key in self.streams
+                        or len(self.streams)
+                        >= self.config.transcode.max_streams
                         or tuner.state != 'locked'
                         or tuner.multiplex != self.multiplexes[number]):
                     continue
-                stream = Stream(self.channels[number], profile, tuner,
+                stream = Stream(self.channels[number], profile, codec, tuner,
                                 prewarm=True, thorough=True)
                 try:
                     await stream.start(
@@ -860,22 +908,22 @@ class Manager:
         pre-warmed streams no longer wanted, and reserve the tuners to tune.
         Must be called with the lock held.
 
-        :return: ``((channel number, profile), tuner)`` pairs, and the
+        :return: ``((channel number, profile, codec), tuner)`` pairs, and the
          tuners to tune mapped to the stream that needs them.
         :rtype: tuple
         """
         now = time.monotonic()
         # Anchors: channels being watched, or just asked for. Neighbours
-        # are warmed at the anchor's profile.
+        # are warmed at the anchor's profile and codec.
         watched = [
             s.key for s in self.streams.values()
             if s.viewers
             or (not s.prewarm and now - s.last_viewed < ANCHOR_GRACE)
         ]
         wanted = []
-        for number, profile in watched:
+        for number, profile, codec in watched:
             for neighbour in neighbours(self.config.channels, number):
-                key = (neighbour, profile)
+                key = (neighbour, profile, codec)
                 if key not in watched and key not in wanted:
                     wanted.append(key)
 
@@ -901,7 +949,11 @@ class Manager:
             self._backoff = {
                 n: until for n, until in self._backoff.items() if until > now
             }
+        # Pre-warm only within transcode.max_streams.
+        room = self.config.transcode.max_streams - len(self.streams)
         for key in wanted:
+            if len(plan) >= room:
+                break
             if key in self.streams:
                 continue
             if self._backoff.get(key, 0) > now:

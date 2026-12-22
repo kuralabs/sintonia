@@ -15,7 +15,7 @@
 import pytest
 
 from sintonia.config import validate
-from sintonia.transcode import _maxrate, command
+from sintonia.transcode import _maxrate, command, offered
 
 CHANNEL = {
     'number': '6.1',
@@ -26,9 +26,19 @@ CHANNEL = {
 URL = 'rtsp://127.0.0.1:8554/ch-6-1'
 
 
-def build(profile='1080p60', **transcode):
+def resolved(hwaccel='nvidia', av1='off', h264='hardware', **transcode):
+    """
+    A ``transcode`` section as startup resolves it: no 'auto' left.
+    """
     config = validate({'transcode': transcode, 'channels': [CHANNEL]})
-    return command(config.transcode, profile, 19232, 0, URL)
+    config.transcode.hwaccel = hwaccel
+    config.transcode.codecs.av1.encode = av1
+    config.transcode.codecs.h264.encode = h264
+    return config.transcode
+
+
+def build(profile='1080p60', codec='h264', **transcode):
+    return command(resolved(**transcode), profile, codec, 19232, 0, URL)
 
 
 def option(argv, name):
@@ -94,7 +104,7 @@ def test_profiles(profile, vf, gop, fps, bitrate):
 
 
 def test_profile_bitrate_from_config():
-    argv = build('720p30', bitrates={'720p30': '2.5M'})
+    argv = build('720p30', codecs={'h264': {'bitrates': {'720p30': '2.5M'}}})
     assert option(argv, '-b:v') == '2.5M'
     assert option(argv, '-maxrate') == '3125k'
 
@@ -105,8 +115,11 @@ def test_profile_bitrate_from_config():
     ('none', ',scale=w=min(iw\\,1280):h=min(ih\\,720)' + FIT),
 ])
 def test_scaling_on_other_hwaccels(hwaccel, scale):
-    assert option(build('720p30', hwaccel=hwaccel), '-vf').endswith(scale)
-    assert 'scale' not in option(build('1080p30', hwaccel=hwaccel), '-vf')
+    h264 = 'software' if hwaccel == 'none' else 'hardware'
+    vf = option(build('720p30', hwaccel=hwaccel, h264=h264), '-vf')
+    assert vf.endswith(scale)
+    vf = option(build('1080p30', hwaccel=hwaccel, h264=h264), '-vf')
+    assert 'scale' not in vf
 
 
 @pytest.mark.parametrize('hwaccel, encoder, vf_start', [
@@ -115,29 +128,28 @@ def test_scaling_on_other_hwaccels(hwaccel, scale):
     ('none', 'libx264', 'bwdif='),
 ])
 def test_other_hwaccels(hwaccel, encoder, vf_start):
-    argv = build(hwaccel=hwaccel)
+    h264 = 'software' if hwaccel == 'none' else 'hardware'
+    argv = build(hwaccel=hwaccel, h264=h264)
     assert option(argv, '-c:v') == encoder
     assert option(argv, '-vf').startswith(vf_start)
     assert '-gpu' not in argv
 
 
 def test_cpu_has_no_hwaccel():
-    assert '-hwaccel' not in build(hwaccel='none')
+    assert '-hwaccel' not in build(hwaccel='none', h264='software')
 
 
 def test_probe():
     argv = build()
     assert option(argv, '-analyzeduration') == '500K'
-    config = validate({'channels': [CHANNEL]})
-    thorough = command(config.transcode, '1080p60', 19232, 0, URL,
+    thorough = command(resolved(), '1080p60', 'h264', 19232, 0, URL,
                        thorough=True)
     assert option(thorough, '-analyzeduration') == '3M'
     assert option(thorough, '-probesize') == '8M'
 
 
 def test_audio_track_index():
-    config = validate({'channels': [CHANNEL]})
-    argv = command(config.transcode, '1080p60', 53921, 2, URL)
+    argv = command(resolved(), '1080p60', 'h264', 53921, 2, URL)
     assert '0:p:53921:a:2' in argv
 
 
@@ -149,3 +161,68 @@ def test_audio_track_index():
 ])
 def test_maxrate(bitrate, expected):
     assert _maxrate(bitrate) == expected
+
+
+# Codecs
+
+
+@pytest.mark.parametrize('hwaccel, encoder', [
+    ('nvidia', 'av1_nvenc'),
+    ('vaapi', 'av1_vaapi'),
+    ('qsv', 'av1_qsv'),
+])
+def test_av1_on_the_gpu(hwaccel, encoder):
+    argv = build('720p30', 'av1', hwaccel=hwaccel, av1='hardware')
+    assert option(argv, '-c:v') == encoder
+    assert option(argv, '-b:v') == '2M'
+    assert option(argv, '-bf') == '0'
+    assert '-profile:v' not in argv
+    assert 'hwdownload' not in option(argv, '-vf')
+    # ffmpeg's AV1 RTP packetizer is experimental.
+    assert option(argv, '-strict') == 'experimental'
+    assert argv.index('-strict') < argv.index('-f', argv.index('-c:a'))
+
+
+def test_av1_on_the_cpu_after_the_gpu():
+    argv = build('1080p60', 'av1', av1='software')
+    # Decoded and deinterlaced on the GPU, then downloaded.
+    assert option(argv, '-hwaccel') == 'cuda'
+    assert option(argv, '-vf') == (
+        'hwupload,yadif_cuda=mode=send_field:parity=auto:deint=interlaced'
+        ',hwdownload,format=nv12'
+    )
+    assert option(argv, '-c:v') == 'libsvtav1'
+    assert option(argv, '-svtav1-params') == 'pred-struct=1:rc=2'
+    assert option(argv, '-b:v') == '5.5M'
+    assert option(argv, '-g') == '30'
+    assert option(argv, '-fpsmax') == '60000/1001'
+    assert '-gpu' not in argv
+    assert '-maxrate' not in argv
+
+
+def test_av1_on_the_cpu_only():
+    argv = build('480p30', 'av1', hwaccel='none', av1='software',
+                 h264='software')
+    assert '-hwaccel' not in argv
+    assert 'hwdownload' not in option(argv, '-vf')
+    assert option(argv, '-vf').startswith('bwdif=')
+    assert option(argv, '-c:v') == 'libsvtav1'
+
+
+def test_h264_on_the_cpu_after_the_gpu():
+    argv = build(h264='software')
+    assert option(argv, '-vf').endswith(',hwdownload,format=nv12')
+    assert option(argv, '-c:v') == 'libx264'
+    assert option(argv, '-profile:v') == 'high'
+    assert '-strict' not in argv
+
+
+def test_h264_profile():
+    argv = build(codecs={'h264': {'profile': 'main'}})
+    assert option(argv, '-profile:v') == 'main'
+
+
+def test_offered_is_best_first():
+    assert offered(resolved(av1='software')) == ['av1', 'h264']
+    assert offered(resolved(av1='off')) == ['h264']
+    assert offered(resolved(av1='hardware', h264='off')) == ['av1']

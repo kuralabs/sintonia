@@ -23,7 +23,8 @@ adapters = []
 prewarm = true
 
 [transcode]
-hwaccel = 'nvidia'
+# The first GPU that works, else the CPU; 'nvidia' makes it required.
+hwaccel = 'auto'
 # NVIDIA device index. Run the container with --gpus all and choose the
 # GPU here: a container given a single GPU other than GPU 0 cannot use
 # NVENC.

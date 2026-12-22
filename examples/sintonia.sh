@@ -28,8 +28,8 @@
 #   SINTONIA_IMAGE    Image (ghcr.io/kuralabs/sintonia:latest).
 #   SINTONIA_CONFIG   Configuration file (config.toml next to this script).
 #   SINTONIA_HWACCEL  GPU access to give the container, matching
-#                     transcode.hwaccel: nvidia (default), vaapi, qsv or
-#                     none.
+#                     transcode.hwaccel: auto (default: every GPU found),
+#                     nvidia, vaapi, qsv or none.
 
 set -o errexit
 set -o nounset
@@ -40,27 +40,43 @@ NAME="${SINTONIA_NAME:-sintonia}"
 IMAGE="${SINTONIA_IMAGE:-ghcr.io/kuralabs/sintonia:latest}"
 CONFIG="${SINTONIA_CONFIG:-${HERE}/config.toml}"
 SCAN="$(dirname "${CONFIG}")/config.scan.toml"
-HWACCEL="${SINTONIA_HWACCEL:-nvidia}"
+HWACCEL="${SINTONIA_HWACCEL:-auto}"
 
 # Seconds to wait for the server to report healthy.
 HEALTH_TIMEOUT=90
 
 VIDEO_GID="$(getent group video | cut -d: -f3)"
 
+# All NVIDIA GPUs: choose one with transcode.gpu (see the README).
+NVIDIA_ARGS=(--gpus all)
+DRI_ARGS=(--device /dev/dri
+    --group-add "$(getent group render | cut -d: -f3)")
+
 case "${HWACCEL}" in
+    auto)
+        # Every GPU the host has; Sintonía uses the first that works, or
+        # the CPU.
+        GPU_ARGS=()
+        if docker info --format '{{json .Runtimes}}' 2>/dev/null \
+                | grep -q nvidia; then
+            GPU_ARGS+=("${NVIDIA_ARGS[@]}")
+        fi
+        if [ -d /dev/dri ]; then
+            GPU_ARGS+=("${DRI_ARGS[@]}")
+        fi
+        ;;
     nvidia)
-        # All GPUs: choose one with transcode.gpu (see the README).
-        GPU_ARGS=(--gpus all)
+        GPU_ARGS=("${NVIDIA_ARGS[@]}")
         ;;
     vaapi | qsv)
-        GPU_ARGS=(--device /dev/dri
-            --group-add "$(getent group render | cut -d: -f3)")
+        GPU_ARGS=("${DRI_ARGS[@]}")
         ;;
     none)
         GPU_ARGS=()
         ;;
     *)
-        echo "ERROR: SINTONIA_HWACCEL must be nvidia, vaapi, qsv or none" >&2
+        echo "ERROR: SINTONIA_HWACCEL must be auto, nvidia, vaapi, qsv or" \
+            "none" >&2
         exit 1
         ;;
 esac

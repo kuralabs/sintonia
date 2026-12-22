@@ -1,6 +1,7 @@
 # AV1 video
 
-Status: proposal, not implemented. The hardware is not installed yet.
+Status: implemented and tested without the RTX 5050 (AV1 on the CPU);
+the steps that need the card are left.
 
 ## Why
 
@@ -269,3 +270,48 @@ different streams can be watched, and pre-warming shrinks to make room.
   limit.
 - HEVC is a possible follow-up, not part of this work. It would fit as a
   third table, with `decode = 'hardware'` by default.
+
+## Implementation notes
+
+Everything that doesn't need the card is done (steps 1 to 6, and 8).
+
+- **Step 1, on this host:** jellyfin-ffmpeg 8.1.3-2 (SVT-AV1, with
+  `-strict experimental` for RTP) → RTSP → MediaMTX v1.21.3 ("2 tracks
+  (AV1, Opus)") → WebRTC → headless Chromium 160, which plays it.
+  Headless Chromium lists AV1 in its WebRTC capabilities, and reports
+  `powerEfficient: false` for every codec, H.264 included (no GPU).
+  Firefox and real devices are still to check, in step 7.
+- **CPU AV1:** `libsvtav1 -preset 10 -svtav1-params pred-struct=1:rc=2`
+  (low delay, constant bitrate). With decoding and deinterlacing on the
+  GPU and `hwdownload,format=nv12`, a 1080p60 stream encodes at 1.7× real
+  time on this host's 12 cores and uses about 2.7 cores; the bitrates
+  land on target (5.59 Mbit/s for 5.5M). In production it keeps real time
+  (15.0 s of video in 15.0 s, 55.5 fps measured in a headless browser,
+  which drops about as many frames with H.264).
+- **Startup resolution** (`checks.resolve`) rewrites `hwaccel` and each
+  `encode` in the configuration: after it, there is no `auto`, and
+  command building stays a pure function. A GPU API passes when it opens
+  the device and moves NV12 frames to it and back; an encoder passes when
+  it encodes two test frames. On this host's 3060s: `nvidia`, AV1 off
+  ("Provided device doesn't support required NVENC features"), H.264 on
+  NVENC. Without a GPU: the CPU, with a warning naming why each API
+  failed ("Cannot load libcuda.so.1", "No VA display found...").
+- **`max_streams`:** a viewer at the limit stops the pre-warmed stream
+  started longest ago; pre-warming plans only within the limit; past it,
+  a 503 "Too many streams: 3 are running, the most allowed
+  (transcode.max_streams)." Checked live with `max_streams = 3`.
+- **Paths** are `ch-<number>-<profile>-<codec>`. Streams report `codec`
+  and `cpu`; the signal details show e.g. "AV1 · Full HD 60 · CPU".
+- **Choosing the codec** in the page: `RTCRtpReceiver.getCapabilities`,
+  and `mediaCapabilities.decodingInfo` (`powerEfficient`) for `decode =
+  'hardware'`, at the current profile's size and rate. A codec whose WHEP
+  negotiation fails, or that never shows a frame, is skipped for the
+  session (`sessionStorage`), unless it is the last offered. Checked in
+  production: a browser with AV1 gets it, one without gets H.264, and a
+  failed AV1 negotiation falls back to H.264.
+- **`h264_profile`** became `transcode.codecs.h264.profile`.
+- **`examples/sintonia.sh`** defaults to `SINTONIA_HWACCEL=auto`: it gives
+  the container the NVIDIA GPUs when Docker has the NVIDIA runtime, and
+  `/dev/dri` when it exists, so a first run works on any host.
+- **Production** runs this build with `[transcode.codecs.av1] encode =
+  'software'`, `decode = 'any'` until the card is installed.

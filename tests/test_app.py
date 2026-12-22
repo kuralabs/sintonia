@@ -29,6 +29,10 @@ CONFIG = validate({'channels': [
     {'number': '15.1', 'name': '15-UCR HD', 'frequency': 479142857,
      'service_id': 32},
 ]})
+# As startup resolves it: AV1 on the CPU, H.264 on the GPU.
+CONFIG.transcode.hwaccel = 'nvidia'
+CONFIG.transcode.codecs.av1.encode = 'software'
+CONFIG.transcode.codecs.h264.encode = 'hardware'
 
 
 class FakeMediaMTX:
@@ -66,11 +70,12 @@ class FakeManager:
     def unsubscribe(self, queue):
         pass
 
-    async def watch(self, number, tuner='auto', profile=None):
+    async def watch(self, number, tuner='auto', profile=None, codec=None):
         if number == '9.9':
             raise StreamError('unknown channel 9.9', 404)
-        self.watched.append((number, tuner, profile))
-        return f'ch-{number.replace(".", "-")}-{profile or "1080p60"}'
+        self.watched.append((number, tuner, profile, codec))
+        return (f'ch-{number.replace(".", "-")}-{profile or "1080p60"}'
+                f'-{codec or "h264"}')
 
 
 @pytest.fixture
@@ -98,6 +103,10 @@ def test_config(client):
     assert body['tuners'] == [0, 1]
     assert body['profiles'] == ['480p30', '720p30', '1080p30', '1080p60']
     assert body['defaults'] == {'desktop': '1080p60', 'phone': '720p30'}
+    assert body['codecs'] == [
+        {'name': 'av1', 'decode': 'hardware'},
+        {'name': 'h264', 'decode': 'any'},
+    ]
 
 
 def test_ui_is_served(client):
@@ -110,15 +119,17 @@ def test_ui_is_served(client):
 def test_watch(client, manager):
     response = client.post('/api/watch', json={'channel': '6.1'})
     assert response.json() == {
-        'path': 'ch-6-1-1080p60', 'whep': '/whep/ch-6-1-1080p60',
+        'path': 'ch-6-1-1080p60-h264', 'whep': '/whep/ch-6-1-1080p60-h264',
     }
-    assert manager.watched == [('6.1', 'auto', None)]
+    assert manager.watched == [('6.1', 'auto', None, None)]
 
     client.post('/api/watch', json={'channel': '15.1', 'tuner': 1})
-    assert manager.watched[-1] == ('15.1', 1, None)
+    assert manager.watched[-1] == ('15.1', 1, None, None)
 
-    client.post('/api/watch', json={'channel': '15.1', 'profile': '480p30'})
-    assert manager.watched[-1] == ('15.1', 'auto', '480p30')
+    client.post('/api/watch', json={
+        'channel': '15.1', 'profile': '480p30', 'codec': 'av1',
+    })
+    assert manager.watched[-1] == ('15.1', 'auto', '480p30', 'av1')
 
 
 @pytest.mark.parametrize('body', [
@@ -155,7 +166,7 @@ def test_whep_proxy(client):
             return httpx.Response(
                 201, content=b'v=0 answer',
                 headers={'Content-Type': 'application/sdp',
-                         'Location': '/ch-6-1-720p30/whep/abc-123'},
+                         'Location': '/ch-6-1-720p30-av1/whep/abc-123'},
             )
         return httpx.Response(200)
 
@@ -163,18 +174,18 @@ def test_whep_proxy(client):
         transport=httpx.MockTransport(upstream),
     )
     response = client.post(
-        '/whep/ch-6-1-720p30', content=b'v=0 offer',
+        '/whep/ch-6-1-720p30-av1', content=b'v=0 offer',
         headers={'Content-Type': 'application/sdp'},
     )
     assert response.status_code == 201
     assert response.content == b'v=0 answer'
-    assert response.headers['location'] == '/whep/ch-6-1-720p30/abc-123'
-    assert seen == {'url': 'http://127.0.0.1:8889/ch-6-1-720p30/whep',
+    assert response.headers['location'] == '/whep/ch-6-1-720p30-av1/abc-123'
+    assert seen == {'url': 'http://127.0.0.1:8889/ch-6-1-720p30-av1/whep',
                     'body': b'v=0 offer'}
 
-    response = client.delete('/whep/ch-6-1-720p30/abc-123')
+    response = client.delete('/whep/ch-6-1-720p30-av1/abc-123')
     assert response.status_code == 200
-    assert seen['url'] == 'http://127.0.0.1:8889/ch-6-1-720p30/whep/abc-123'
+    assert seen['url'] == 'http://127.0.0.1:8889/ch-6-1-720p30-av1/whep/abc-123'
 
 
 def test_whep_proxy_refuses_unknown_paths(client):

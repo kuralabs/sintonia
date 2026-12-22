@@ -45,7 +45,8 @@ supported but untested. See [docs/plan.md](https://github.com/kuralabs/sintonia/
   - NVIDIA: the driver and the
     [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
   - Intel or AMD: `/dev/dri` (VAAPI or QSV).
-  - No GPU: CPU transcoding works, but takes a core or more per channel.
+  - No GPU: Sintonía still starts, encoding H.264 on the CPU, but that
+    takes a core or more per channel.
 - **Clients on the same network**: Chrome on desktop or Android. The video
   reaches them over UDP port 8189, so a firewall on the host must allow it
   (`ufw allow 8189/udp`).
@@ -79,21 +80,21 @@ and keeps the configuration next to it.
    `./sintonia.sh scan --channels 14-51` scans fewer RF channels.
 
 3. Add your settings to `config.toml`, below the `standard` line and
-   above the channels. The defaults suit one NVIDIA GPU, so you may need
-   none:
+   above the channels. The defaults find the GPU and use it, so you may
+   need none:
 
    ```toml
    [server]
    port = 8080           # change it if 8080 is in use on the host
 
    [transcode]
-   hwaccel = 'nvidia'    # 'vaapi', 'qsv' or 'none'
+   hwaccel = 'auto'      # or 'nvidia', 'vaapi', 'qsv', 'none'
    gpu = 0               # NVIDIA: which GPU
    ```
 
-   For VAAPI, QSV or none, also run the script with
-   `SINTONIA_HWACCEL=vaapi` (or `qsv`, `none`) so the container gets the
-   right devices.
+   The script gives the container every GPU it finds. To give it only
+   one kind, run it with `SINTONIA_HWACCEL=nvidia` (or `vaapi`, `qsv`,
+   `none`).
 
 4. Start it:
 
@@ -123,13 +124,17 @@ example.
 | `server.port` | `8080` | Web page and API |
 | `tuners.adapters` | `[]` | DVB adapters to use; empty means all |
 | `tuners.prewarm` | `true` | Keep the neighbouring channels live on spare tuners |
-| `transcode.hwaccel` | `'nvidia'` | `'nvidia'`, `'vaapi'`, `'qsv'` or `'none'` |
+| `transcode.hwaccel` | `'auto'` | `'auto'`, `'nvidia'`, `'vaapi'`, `'qsv'` or `'none'` (see below) |
 | `transcode.gpu` | `0` | NVIDIA GPU index |
 | `transcode.vaapi_device` | `'/dev/dri/renderD128'` | VAAPI and QSV device |
 | `transcode.profiles` | all four | Quality profiles viewers can choose (see below) |
 | `transcode.defaults.desktop` | `'1080p60'` | Profile for a new viewer on a computer |
 | `transcode.defaults.phone` | `'720p30'` | Profile for a new viewer on a phone or tablet |
-| `transcode.bitrates.<profile>` | see below | Video bitrate of a profile |
+| `transcode.max_streams` | `12` | Transcodes at once, pre-warmed ones included |
+| `transcode.codecs.<codec>.encode` | `'auto'` | `'auto'`, `'hardware'`, `'software'` or `'off'` (see below) |
+| `transcode.codecs.<codec>.decode` | see below | Which browsers get the codec: `'hardware'` or `'any'` |
+| `transcode.codecs.<codec>.bitrates.<profile>` | see below | Video bitrate of a profile |
+| `transcode.codecs.h264.profile` | `'high'` | `'high'`, `'main'` or `'baseline'` |
 | `transcode.audio_normalize` | `true` | Even out loudness between channels |
 | `mediamtx.webrtc_udp_port` | `8189` | UDP port the video reaches clients on |
 | `mediamtx.webrtc_hosts` | `[]` | Extra addresses to offer clients (see below) |
@@ -141,18 +146,15 @@ Each viewer chooses a quality profile with the gear button; it is
 remembered per browser. A profile is an upper bound: a smaller source is
 not upscaled, and a 30 fps profile keeps 30 fps sources as they are.
 
-| Profile | Menu | Size | Frame rate | Bitrate |
-|---|---|---|---|---|
-| `480p30` | SD | 854×480 | 30 | `'1.5M'` |
-| `720p30` | HD | 1280×720 | 30 | `'3M'` |
-| `1080p30` | Full HD | 1920×1080 | 30 | `'5M'` |
-| `1080p60` | Full HD 60 | 1920×1080 | 60 | `'8M'` |
+| Profile | Menu | Size | Frame rate | AV1 | H.264 |
+|---|---|---|---|---|---|
+| `480p30` | SD | 854×480 | 30 | `'1M'` | `'1.5M'` |
+| `720p30` | HD | 1280×720 | 30 | `'2M'` | `'3M'` |
+| `1080p30` | Full HD | 1920×1080 | 30 | `'3.5M'` | `'5M'` |
+| `1080p60` | Full HD 60 | 1920×1080 | 60 | `'5.5M'` | `'8M'` |
 
-Each channel watched at a profile is one encode, so two viewers on one
-channel at different profiles cost two. GeForce cards allow 12 NVENC
-sessions at once (driver 591.44 or later; 8 before), pre-warmed neighbours
-included. Listing fewer profiles saves sessions; with one, the gear is
-hidden:
+Listing fewer profiles saves encodes (see `max_streams` below); with one,
+the gear is hidden:
 
 ```toml
 [transcode]
@@ -162,6 +164,53 @@ profiles = ['720p30', '1080p60']
 desktop = '1080p60'
 phone = '720p30'
 ```
+
+### GPU and codecs
+
+With `hwaccel = 'auto'`, Sintonía tries NVIDIA, then VAAPI, then QSV, and
+uses the first that works for decoding, deinterlacing and scaling. With
+none, it transcodes on the CPU and logs why each failed. Naming one
+(`'nvidia'`) makes it required: Sintonía refuses to start without it.
+
+Video goes out as AV1 or H.264. A browser gets AV1 when it decodes it as
+`decode` asks, and H.264 otherwise: H.264 is the fallback, which every
+browser plays. Viewers don't choose; the signal details show what they
+get. Each codec has the same settings:
+
+- `encode`: `'hardware'` (on the GPU, or refuse to start), `'software'`
+  (on the CPU: SVT-AV1 or x264), `'off'`, or `'auto'`: on the GPU when it
+  can; otherwise H.264, the fallback, goes to the CPU, and AV1 is off.
+- `decode`: `'any'` (every browser that can decode it) or `'hardware'`
+  (only browsers that decode it in hardware: software AV1 decoding drains
+  phone batteries). The fallback, H.264, defaults to `'any'`; AV1 to
+  `'hardware'`.
+
+What `auto` gives:
+
+| GPU | AV1 | H.264 |
+|---|---|---|
+| NVIDIA RTX 40 or 50 series, Intel Arc | GPU | GPU |
+| NVIDIA RTX 30 series and older | off | GPU |
+| None | off | CPU |
+
+```toml
+# AV1 on the CPU, for a GPU without AV1 (about 3 cores per 1080p60
+# stream), to every browser that decodes it.
+[transcode.codecs.av1]
+encode = 'software'
+decode = 'any'
+```
+
+Each channel watched at a profile and codec is one encode, pre-warmed
+neighbours included: two viewers of one channel, one getting AV1 and the
+other H.264, cost two. GeForce cards allow 12 NVENC sessions at once
+(driver 591.44 or later; 8 before), so `max_streams` defaults to 12. At
+that limit, a viewer's channel stops a pre-warmed one, and past it the
+viewer is told there are too many streams. `sintonia check` shows how each
+codec is encoded, and the NVENC sessions open on the host, other
+programs' included.
+
+### Channels
 
 Each channel has a `number`, a `name`, the multiplex `frequency` in Hz and
 the `service_id`; the scan fills them in. `sintonia import channels.conf`
@@ -230,7 +279,8 @@ the container's own address.
 
 `docker exec sintonia sintonia check` checks the set-up at any time. The
 server runs the same checks at start-up and refuses to start, with a hint,
-if the tuners, ffmpeg, the GPU or MediaMTX are not usable.
+if the tuners, ffmpeg, a GPU or encoder asked for, or MediaMTX are not
+usable.
 
 ### NVIDIA GPUs
 
