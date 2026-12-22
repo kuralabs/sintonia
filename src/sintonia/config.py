@@ -34,9 +34,9 @@ from ferberus import Validator
 from objns import Namespace
 
 from . import standards
+from .transcode import PROFILES
 
 HWACCELS = ['nvidia', 'vaapi', 'qsv', 'none']
-OUTPUTS = ['1080p60', '1080p30', '720p60']
 H264_PROFILES = ['high', 'main', 'baseline']
 
 BITRATE = r'^[0-9]+(\.[0-9]+)?[kKmM]?$'
@@ -102,11 +102,39 @@ SCHEMA = {
             'vaapi_device': {
                 'type': 'string', 'default': '/dev/dri/renderD128',
             },
-            'output': {
-                'type': 'string', 'default': '1080p60', 'allowed': OUTPUTS,
+            # Quality profiles offered to viewers.
+            'profiles': {
+                'type': 'list',
+                'default': list(PROFILES),
+                'minlength': 1,
+                'schema': {'type': 'string', 'allowed': list(PROFILES)},
             },
-            'video_bitrate': {
-                'type': 'string', 'default': '8M', 'regex': BITRATE,
+            # Profile of a viewer who has not chosen one, by platform.
+            'defaults': {
+                'type': 'dict',
+                'default': {},
+                'schema': {
+                    'desktop': {
+                        'type': 'string', 'default': '1080p60',
+                        'allowed': list(PROFILES),
+                    },
+                    'phone': {
+                        'type': 'string', 'default': '720p30',
+                        'allowed': list(PROFILES),
+                    },
+                },
+            },
+            # Video bitrate of each profile.
+            'bitrates': {
+                'type': 'dict',
+                'default': {},
+                'schema': {
+                    name: {
+                        'type': 'string', 'default': profile.bitrate,
+                        'regex': BITRATE,
+                    }
+                    for name, profile in PROFILES.items()
+                },
             },
             'h264_profile': {
                 'type': 'string', 'default': 'high',
@@ -291,6 +319,17 @@ def validate(document):
     adapters = normalized['tuners']['adapters']
     if len(set(adapters)) != len(adapters):
         raise ConfigError('tuners.adapters lists an adapter twice')
+
+    transcode = normalized['transcode']
+    profiles = transcode['profiles']
+    if len(set(profiles)) != len(profiles):
+        raise ConfigError('transcode.profiles lists a profile twice')
+    for platform, profile in transcode['defaults'].items():
+        if profile not in profiles:
+            raise ConfigError(
+                f'transcode.defaults.{platform}: {profile} is not in '
+                f'transcode.profiles ({", ".join(profiles)})'
+            )
 
     channels = normalized.pop('channels')
     config = Namespace(normalized)

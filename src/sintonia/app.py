@@ -42,6 +42,8 @@ SSE_PING = 15
 
 WATCH_SCHEMA = {
     'channel': {'type': 'string', 'required': True, 'empty': False},
+    # Checked against the offered profiles by the manager.
+    'profile': {'type': 'string', 'nullable': True, 'default': None},
     'tuner': {
         'default': 'auto',
         'anyof': [
@@ -72,6 +74,8 @@ async def config_endpoint(request):
             for c in state.config.channels
         ],
         'tuners': [t.adapter for t in state.manager.tuners],
+        'profiles': list(state.config.transcode.profiles),
+        'defaults': dict(state.config.transcode.defaults),
     })
 
 
@@ -127,7 +131,7 @@ async def watch_endpoint(request):
     body = validator.document
     try:
         path = await request.app.state.manager.watch(
-            body['channel'], body['tuner'],
+            body['channel'], body['tuner'], body['profile'],
         )
     except StreamError as e:
         log.warning('watch %s: %s', body['channel'], e)
@@ -225,7 +229,11 @@ def create_app(config, adapters, mediamtx=None, manager=None):
         app.state.config = config
         app.state.mediamtx = mediamtx
         app.state.manager = manager
-        app.state.paths = {path_name(c.number) for c in config.channels}
+        app.state.paths = {
+            path_name(c.number, profile)
+            for c in config.channels
+            for profile in config.transcode.profiles
+        }
         app.state.http = httpx.AsyncClient(timeout=10)
         await mediamtx.start()
         await manager.start()

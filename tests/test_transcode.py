@@ -26,9 +26,9 @@ CHANNEL = {
 URL = 'rtsp://127.0.0.1:8554/ch-6-1'
 
 
-def build(**transcode):
+def build(profile='1080p60', **transcode):
     config = validate({'transcode': transcode, 'channels': [CHANNEL]})
-    return command(config.transcode, 19232, 0, URL)
+    return command(config.transcode, profile, 19232, 0, URL)
 
 
 def option(argv, name):
@@ -50,6 +50,7 @@ def test_nvidia_default():
     )
     assert option(argv, '-g') == '30'
     assert option(argv, '-bf') == '0'
+    assert option(argv, '-fpsmax') == '60000/1001'
     assert option(argv, '-b:v') == '8M'
     assert option(argv, '-maxrate') == '10000k'
     assert option(argv, '-i') == 'pipe:0'
@@ -70,16 +71,42 @@ def test_without_normalize():
     assert option(build(audio_normalize=False), '-af') == 'aresample=async=1'
 
 
-@pytest.mark.parametrize('output, vf, gop', [
-    ('1080p30', 'hwupload,yadif_cuda=mode=send_frame:parity=auto'
-                ':deint=interlaced', '15'),
-    ('720p60', 'hwupload,yadif_cuda=mode=send_field:parity=auto'
-               ':deint=interlaced,scale_cuda=1280:720', '30'),
+FIT = ':force_original_aspect_ratio=decrease:force_divisible_by=2'
+DEINTERLACE = 'hwupload,yadif_cuda=mode={}:parity=auto:deint=interlaced'
+
+
+@pytest.mark.parametrize('profile, vf, gop, fps, bitrate', [
+    ('480p30', DEINTERLACE.format('send_frame')
+     + ',scale_cuda=w=min(iw\\,854):h=min(ih\\,480)' + FIT,
+     '15', '30000/1001', '1.5M'),
+    ('720p30', DEINTERLACE.format('send_frame')
+     + ',scale_cuda=w=min(iw\\,1280):h=min(ih\\,720)' + FIT,
+     '15', '30000/1001', '3M'),
+    ('1080p30', DEINTERLACE.format('send_frame'), '15', '30000/1001', '5M'),
+    ('1080p60', DEINTERLACE.format('send_field'), '30', '60000/1001', '8M'),
 ])
-def test_outputs(output, vf, gop):
-    argv = build(output=output)
+def test_profiles(profile, vf, gop, fps, bitrate):
+    argv = build(profile)
     assert option(argv, '-vf') == vf
     assert option(argv, '-g') == gop
+    assert option(argv, '-fpsmax') == fps
+    assert option(argv, '-b:v') == bitrate
+
+
+def test_profile_bitrate_from_config():
+    argv = build('720p30', bitrates={'720p30': '2.5M'})
+    assert option(argv, '-b:v') == '2.5M'
+    assert option(argv, '-maxrate') == '3125k'
+
+
+@pytest.mark.parametrize('hwaccel, scale', [
+    ('vaapi', ',scale_vaapi=w=min(iw\\,1280):h=min(ih\\,720)' + FIT),
+    ('qsv', ':w=min(cw\\,1280\\,720*cw/ch):h=-1'),
+    ('none', ',scale=w=min(iw\\,1280):h=min(ih\\,720)' + FIT),
+])
+def test_scaling_on_other_hwaccels(hwaccel, scale):
+    assert option(build('720p30', hwaccel=hwaccel), '-vf').endswith(scale)
+    assert 'scale' not in option(build('1080p30', hwaccel=hwaccel), '-vf')
 
 
 @pytest.mark.parametrize('hwaccel, encoder, vf_start', [
@@ -102,14 +129,15 @@ def test_probe():
     argv = build()
     assert option(argv, '-analyzeduration') == '500K'
     config = validate({'channels': [CHANNEL]})
-    thorough = command(config.transcode, 19232, 0, URL, thorough=True)
+    thorough = command(config.transcode, '1080p60', 19232, 0, URL,
+                       thorough=True)
     assert option(thorough, '-analyzeduration') == '3M'
     assert option(thorough, '-probesize') == '8M'
 
 
 def test_audio_track_index():
     config = validate({'channels': [CHANNEL]})
-    argv = command(config.transcode, 53921, 2, URL)
+    argv = command(config.transcode, '1080p60', 53921, 2, URL)
     assert '0:p:53921:a:2' in argv
 
 

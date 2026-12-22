@@ -90,7 +90,7 @@ more improvements. The image is published as `latest` from `main`.
 | Tuning | DVB ioctls from Python (`FE_SET_PROPERTY`, `FE_READ_STATUS`, `DTV_STAT_*`) |
 | Transcoding | jellyfin-ffmpeg 8.1+ (`jellyfin-ffmpeg8` from Jellyfin's apt repo) |
 | Delivery | MediaMTX, pinned release, checksum verified |
-| Video out | H.264 (NVENC), no B-frames, 0.5 s GOP, ~8 Mbit/s |
+| Video out | H.264 (NVENC), no B-frames, 0.5 s GOP; per-viewer quality profiles, 480p30 to 1080p60 (1.5 to 8 Mbit/s) |
 | Audio out | Opus 48 kHz stereo 128 kbit/s, `dynaudnorm=f=100:g=5` levelling |
 | Frontend | Plain HTML, ES modules and CSS, no build step |
 | Tests | pytest, pytest-asyncio (no hardware needed) |
@@ -111,9 +111,18 @@ adapters = [0, 1, 2, 3]
 [transcode]
 hwaccel = 'nvidia'
 gpu = 1                     # device index; see the NVENC note above
-output = '1080p60'          # 1080p60 | 1080p30 | 720p60
-video_bitrate = '8M'
 audio_normalize = true      # Costa Rican channels are badly levelled
+profiles = ['480p30', '720p30', '1080p30', '1080p60']
+
+[transcode.defaults]        # profile of a new viewer, per platform
+desktop = '1080p60'
+phone = '720p30'
+
+[transcode.bitrates]
+480p30 = '1.5M'
+720p30 = '3M'
+1080p30 = '5M'
+1080p60 = '8M'
 
 [[channels]]
 number = '6.1'

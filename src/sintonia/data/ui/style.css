@@ -117,8 +117,68 @@ button, select {
 }
 
 .sound {
+    right: 120px;
+    bottom: 16px;
+}
+
+.quality {
     right: 68px;
     bottom: 16px;
+}
+
+
+/* Against the viewport (placed by app.js): it may extend past the player
+   on phones, where the player is short. */
+.quality-menu {
+    position: fixed;
+    z-index: 10;
+    min-width: 190px;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    background: rgba(20, 23, 31, 0.92);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border-radius: var(--radius);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+
+.quality-menu button {
+    display: grid;
+    grid-template-columns: 18px 1fr;
+    column-gap: 8px;
+    align-items: baseline;
+    padding: 8px 12px 8px 8px;
+    border: 0;
+    border-radius: calc(var(--radius) - 4px);
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+}
+
+.quality-menu button:hover, .quality-menu button:focus-visible {
+    background: rgba(255, 255, 255, 0.1);
+    outline: none;
+}
+
+.quality-menu button::before {
+    content: '';
+    grid-row: span 2;
+}
+
+.quality-menu button[aria-checked="true"]::before {
+    content: '✓';
+    color: var(--accent, #4f8cff);
+}
+
+.quality-name {
+    font-weight: 600;
+}
+
+.quality-detail {
+    grid-column: 2;
+    font-size: 12px;
+    color: var(--muted);
 }
 
 .sound .sound-off, .sound.muted .sound-on {
@@ -443,6 +503,11 @@ body.pane-collapsed .pane {
 
 /* Phones in portrait: video on top, list below. */
 @media (max-width: 800px) and (orientation: portrait) {
+    /* The "Tap to turn the sound on" hint covers it on phones. */
+    .quality.covered {
+        display: none;
+    }
+
     body {
         flex-direction: column;
     }

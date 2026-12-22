@@ -21,6 +21,7 @@ const TEXT = {
         unmute: 'Tap to turn the sound on',
         mute: 'Mute (M)',
         soundOn: 'Turn the sound on (M)',
+        profile: 'Quality (Q)',
         fullscreen: 'Fullscreen (F)',
         channels: 'Channels (P)',
         details: 'Signal details (I)',
@@ -40,6 +41,7 @@ const TEXT = {
         unmute: 'Toque para activar el sonido',
         mute: 'Silenciar (M)',
         soundOn: 'Activar el sonido (M)',
+        profile: 'Calidad (Q)',
         fullscreen: 'Pantalla completa (F)',
         channels: 'Canales (P)',
         details: 'Detalles de la señal (I)',
@@ -56,6 +58,15 @@ const TEXT = {
         offline: 'No se alcanza el servidor, reintentando…',
     },
 };
+// Quality profiles: a short name, and the details. The names read the
+// same in Spanish.
+const PROFILES = {
+    '480p30': ['SD', '480p · 30 fps'],
+    '720p30': ['HD', '720p · 30 fps'],
+    '1080p30': ['Full HD', '1080p · 30 fps'],
+    '1080p60': ['Full HD 60', '1080p · 60 fps'],
+};
+
 const LANG = navigator.language.toLowerCase().startsWith('es') ? 'es' : 'en';
 const T = TEXT[LANG];
 
@@ -76,6 +87,8 @@ const state = {
     session: null,
     generation: 0,
     server: { tuners: [], streams: [] },
+    profiles: [],
+    profile: null,
 };
 
 function load(key, fallback) {
@@ -179,22 +192,39 @@ function markCurrent() {
     }
 }
 
+// The streams of each channel: one per quality profile being watched.
+function streamsByNumber(streams) {
+    const byNumber = new Map();
+    for (const stream of streams) {
+        byNumber.set(stream.number,
+                     [...(byNumber.get(stream.number) || []), stream]);
+    }
+    return byNumber;
+}
+
+// The stream this viewer watches: the current channel, at its profile.
+function currentStream(byNumber) {
+    const current = state.channels[state.index];
+    return current && (byNumber.get(current.number) || [])
+        .find((s) => s.profile === state.profile);
+}
+
 function renderServerState() {
     const { tuners, streams } = state.server;
-    const byNumber = new Map(streams.map((s) => [s.number, s]));
+    const byNumber = streamsByNumber(streams);
     for (const button of $('channels').querySelectorAll('button')) {
         const channel = state.channels[Number(button.dataset.index)];
-        const stream = byNumber.get(channel.number);
+        const found = byNumber.get(channel.number) || [];
+        const on = found.some((s) => !s.prewarm);
         const live = button.querySelector('.live');
-        live.classList.toggle('on', Boolean(stream && !stream.prewarm));
-        live.classList.toggle('warm', Boolean(stream && stream.prewarm));
+        live.classList.toggle('on', on);
+        live.classList.toggle('warm', !on && found.length > 0);
     }
 
     renderSignal(tuners, byNumber);
 
     // "No signal" when the current channel's tuner lost its lock.
-    const current = state.channels[state.index];
-    const stream = current && byNumber.get(current.number);
+    const stream = currentStream(byNumber);
     const tuner = stream && tuners.find((t) => t.adapter === stream.tuner);
     if (tuner && tuner.state === 'nolock') {
         showMessage(T.noSignal);
@@ -248,7 +278,7 @@ function describe(tuner) {
 
 function renderSignal(tuners, byNumber) {
     const current = state.channels[state.index];
-    const stream = current && byNumber.get(current.number);
+    const stream = currentStream(byNumber);
     const tuner = stream && tuners.find((t) => t.adapter === stream.tuner);
     const level = quality(tuner);
     $('bars').dataset.level = level === null ? '' : level;
@@ -268,7 +298,7 @@ function renderSignal(tuners, byNumber) {
             item.textContent = number;
             if (current && number === current.number) {
                 item.className = 'watching';
-            } else if (byNumber.get(number)?.prewarm) {
+            } else if ((byNumber.get(number) || []).every((s) => s.prewarm)) {
                 item.className = 'warm';
             }
             channels.append(item);
@@ -318,7 +348,9 @@ async function tune(channel) {
         const response = await fetch('/api/watch', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ channel: channel.number }),
+            body: JSON.stringify({
+                channel: channel.number, profile: state.profile,
+            }),
         });
         const body = await response.json();
         if (generation !== state.generation) {
@@ -396,6 +428,7 @@ function renderSound() {
     $('unmute').hidden = !hint;
     const button = $('sound');
     button.hidden = hint;
+    $('quality').classList.toggle('covered', hint);
     button.classList.toggle('muted', video.muted);
     const text = video.muted ? T.soundOn : T.mute;
     button.setAttribute('aria-label', text);
@@ -403,6 +436,108 @@ function renderSound() {
 }
 
 video.addEventListener('volumechange', renderSound);
+
+/* Quality --------------------------------------------------------------- */
+
+// Phones and tablets: the browser says so, or there is only a touch
+// screen to point with.
+function isPhone() {
+    if (navigator.userAgentData) {
+        return navigator.userAgentData.mobile
+            || !matchMedia('(any-pointer: fine)').matches;
+    }
+    return matchMedia('(pointer: coarse)').matches
+        && !matchMedia('(any-pointer: fine)').matches;
+}
+
+function setupQuality(config) {
+    state.profiles = config.profiles;
+    const saved = load('profile', null);
+    const fallback = config.defaults[isPhone() ? 'phone' : 'desktop'];
+    state.profile = state.profiles.includes(saved) ? saved : fallback;
+    // One profile: nothing to choose.
+    $('quality').hidden = state.profiles.length < 2;
+    $('quality-menu').setAttribute('aria-label', T.profile);
+    $('quality-menu').replaceChildren(...state.profiles.map((profile) => {
+        const [name, detail] = PROFILES[profile] || [profile, ''];
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.setAttribute('role', 'menuitemradio');
+        item.dataset.profile = profile;
+        const label = document.createElement('span');
+        label.className = 'quality-name';
+        label.textContent = name;
+        const small = document.createElement('span');
+        small.className = 'quality-detail';
+        small.textContent = detail;
+        item.append(label, small);
+        item.addEventListener('click', () => chooseProfile(profile));
+        return item;
+    }));
+    renderQuality();
+}
+
+function renderQuality() {
+    for (const item of $('quality-menu').children) {
+        item.setAttribute('aria-checked',
+                          String(item.dataset.profile === state.profile));
+    }
+}
+
+function qualityOpen() {
+    return !$('quality-menu').hidden;
+}
+
+// The menu is placed against the viewport: above the gear when there is
+// room, else below it (phones in portrait, where the player is short).
+function placeQualityMenu() {
+    const menu = $('quality-menu');
+    const gear = $('quality').getBoundingClientRect();
+    const gap = 8;
+    menu.style.right = `${window.innerWidth - gear.right}px`;
+    const height = menu.offsetHeight;
+    if (gear.top - gap - height >= 0) {
+        menu.style.top = `${gear.top - gap - height}px`;
+    } else {
+        menu.style.top = `${gear.bottom + gap}px`;
+    }
+}
+
+function toggleQuality(open) {
+    const menu = $('quality-menu');
+    const show = open === undefined ? menu.hidden : open;
+    if (show === qualityOpen()) {
+        return;
+    }
+    menu.hidden = !show;
+    $('quality').setAttribute('aria-expanded', String(show));
+    if (show) {
+        placeQualityMenu();
+        menu.querySelector('[aria-checked="true"]')?.focus();
+    }
+    wake();
+}
+
+function chooseProfile(profile) {
+    toggleQuality(false);
+    if (profile === state.profile) {
+        return;
+    }
+    state.profile = profile;
+    save('profile', profile);
+    renderQuality();
+    // Like a channel change: the stream starts again at the new profile.
+    select(state.index);
+}
+
+// Up/Down in the open menu move between profiles.
+function moveInQuality(step) {
+    const items = [...$('quality-menu').children];
+    const index = items.indexOf(document.activeElement);
+    const next = index < 0 ? 0
+        : (index + step + items.length) % items.length;
+    items[next].focus();
+}
 
 /* Fullscreen, pane, idle controls --------------------------------------- */
 
@@ -426,7 +561,12 @@ let idleTimer = null;
 function wake() {
     player.classList.remove('idle');
     clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => player.classList.add('idle'), IDLE_MS);
+    idleTimer = setTimeout(() => {
+        // Not while the quality menu is open.
+        if (!qualityOpen()) {
+            player.classList.add('idle');
+        }
+    }, IDLE_MS);
 }
 
 /* Screen wake lock: keep the phone's screen on while watching. */
@@ -457,6 +597,22 @@ document.addEventListener('keydown', (event) => {
     if (event.altKey || event.ctrlKey || event.metaKey) {
         return;
     }
+    if (qualityOpen()) {
+        // Enter and Space choose the focused profile (it is a button).
+        const keys = {
+            ArrowUp: () => moveInQuality(-1),
+            ArrowDown: () => moveInQuality(1),
+            Escape: () => toggleQuality(false),
+            q: () => toggleQuality(false),
+            Q: () => toggleQuality(false),
+        };
+        if (keys[event.key]) {
+            event.preventDefault();
+            keys[event.key]();
+            wake();
+        }
+        return;
+    }
     let handled = true;
     switch (event.key) {
         case 'ArrowUp':
@@ -480,6 +636,12 @@ document.addEventListener('keydown', (event) => {
         case 'i':
         case 'I':
             toggleDetails();
+            break;
+        case 'q':
+        case 'Q':
+            if (!$('quality').hidden) {
+                toggleQuality(true);
+            }
             break;
         default:
             handled = false;
@@ -532,6 +694,18 @@ player.addEventListener('dblclick', (event) => {
 });
 $('unmute').addEventListener('click', () => setSound(true));
 $('sound').addEventListener('click', toggleSound);
+$('quality').addEventListener('click', () => toggleQuality());
+// A tap or click anywhere else closes the quality menu.
+document.addEventListener('pointerdown', (event) => {
+    if (qualityOpen() && !event.target.closest('#quality-menu, #quality')) {
+        toggleQuality(false);
+    }
+});
+window.addEventListener('resize', () => {
+    if (qualityOpen()) {
+        placeQualityMenu();
+    }
+});
 $('fullscreen').addEventListener('click', toggleFullscreen);
 $('pane-toggle').addEventListener('click', togglePane);
 $('signal').addEventListener('click', () => toggleDetails());
@@ -550,7 +724,8 @@ function connectEvents() {
     events.addEventListener('notice', (event) => {
         const notice = JSON.parse(event.data);
         const current = state.channels[state.index];
-        if (current && notice.channel === current.number) {
+        if (current && notice.channel === current.number
+                && (!notice.profile || notice.profile === state.profile)) {
             showToast(notice.message);
             // Our tuner was taken: get the channel back on another one.
             setTimeout(() => select(state.index), 500);
@@ -588,6 +763,7 @@ async function start() {
     }
     state.channels = config.channels;
     renderChannels();
+    setupQuality(config);
 
     toggleDetails(load('details', false));
 
