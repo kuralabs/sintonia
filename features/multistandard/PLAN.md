@@ -1,6 +1,7 @@
 # Multi-standard support: plugin API
 
-Status: **accepted design, not implemented**. Target: Sintonía 1.1.
+Status: **implemented** on `features/multistandard` (see
+[Implementation notes](#implementation-notes)). Target: Sintonía 1.1.
 
 Sintonía 1.0 supports ISDB-T (ISDB-Tb, 6 MHz) only, because that is the
 broadcast we can receive and test. This plan makes the broadcast standard
@@ -107,8 +108,8 @@ class Service:
     :param identity: Equal for the same service received on two
      multiplexes (a repeater): only the cleaner reception is kept.
      ``None`` never matches.
-    :param float quality: Set by the core from the reception (share of
-     corrupt packets, then C/N); lower errors win between repeaters.
+    :param float quality: Higher is better. The core sets it to minus the
+     share of corrupt packets of the reception.
     """
 
     multiplex: Multiplex
@@ -116,7 +117,7 @@ class Service:
     name: str
     number: tuple | None = None
     identity: object = None
-    quality: tuple | None = None
+    quality: float = 0.0
 
 
 @dataclass
@@ -139,12 +140,11 @@ class Tables:
     Collects one multiplex's service information from its stream.
     """
 
-    #: PIDs to read; the core gives ``feed()`` only these packets.
-    pids = frozenset()
-
     def feed(self, data):
         """
-        :param bytes data: Transport stream packets of ``pids``.
+        :param bytes data: Transport stream bytes, whole packets or not.
+
+        :return: Whether every table was seen (``complete``).
         """
         raise NotImplementedError
 
@@ -152,6 +152,12 @@ class Tables:
     def complete(self):
         """
         Whether every table was seen, so the scan can stop early.
+        """
+        raise NotImplementedError
+
+    def names(self):
+        """
+        Names of every service seen, TV or not, for the scan progress.
         """
         raise NotImplementedError
 ```
@@ -317,17 +323,17 @@ class Standard:
 
     # Checks
 
-    def checks(self, config):
-        """
-        Extra start-up checks, such as a minimum ffmpeg version.
+    #: Oldest ffmpeg that decodes this standard, and why.
+    min_ffmpeg = None
+    min_ffmpeg_reason = None
 
-        :param config: The whole configuration.
-        :type config: objns.Namespace
-
-        :return: ``checks.Problem`` objects, empty when all is well.
-        :rtype: list
+    def check(self, config):
         """
-        return []
+        Extra start-up checks.
+
+        :raises sintonia.checks.CheckError: Saying what is wrong and how
+         to fix it.
+        """
 ```
 
 ## The shared DVB layer (`sintonia/standards/dvb.py`)
@@ -390,8 +396,8 @@ class Isdbt(DvbFamily):
     def is_tv(self, service_id, service):
         ...     # TV service types; one-seg only if options.oneseg
 
-    def checks(self, config):
-        ...     # ffmpeg >= 8.1 for the LATM audio
+    min_ffmpeg = (8, 1)     # for the LATM audio
+    min_ffmpeg_reason = 'to decode ISDB-Tb audio'
 ```
 
 `region = 'americas'` is the 6 MHz plan of today (VHF 7–13, UHF 14–69);
@@ -430,10 +436,10 @@ change in a minor release until a second standard has been built on it.
     label.
 - **`scanner.py`** keeps only what is generic:
   - The tuner threads, waiting for the lock, settle-then-measure (it
-    already counts corrupt packets itself).
+    counts corrupt packets itself).
   - `describe()`.
-  - TOML output, which now also writes `standard = ...` and the
-    `[standards.<name>]` options used.
+  - TOML output names the standard (`standard = ...`) unless it is the
+    default.
 - **`psi.py`** gets the generic part of `si.py`: the section reader, CRC,
   PAT and text decoding.
 - **CLI**:
@@ -499,8 +505,8 @@ Each step keeps the suite green and ISDB-T behaviour unchanged.
 - No `standard` means `'isdbt'`; no `[standards.isdbt]` means its
   defaults. `bandwidth` on channels stays valid.
 - The HTTP API and UI do not change; the state gains a multiplex label.
-- `sintonia scan` and `import` output gains `standard = 'isdbt'` at the
-  top, which 1.0 would reject: scan with 1.1 for 1.1.
+- `sintonia scan` and `import` output for ISDB-T is unchanged: the
+  default standard is not named, so 1.0 reads it too.
 
 ## Later
 
@@ -509,3 +515,39 @@ Each step keeps the suite green and ISDB-T behaviour unchanged.
   them apart; tuner choice would also match delivery systems.
 - DVB-T/T2 plugin, then ATSC, each "supported but untested" until a user
   with the broadcast confirms it and, ideally, contributes a capture.
+
+## Implementation notes
+
+Where the implementation differs from the design above, and why:
+
+- **Checks**: `Standard.check()` raises `CheckError`, like the core's
+  checks, instead of returning problems. The ffmpeg version is declared
+  (`min_ffmpeg`, `min_ffmpeg_reason`) rather than checked by the plugin:
+  the core already runs `ffmpeg -version`. The core's own minimum is now
+  8.0; ISDB-T raises it to 8.1.
+- **`Tables`** has no `pids` (it gets the whole stream and filters itself,
+  as the section reader did) and no `has_services`; `names()` serves the
+  scan progress. The core measures corrupt packets itself.
+- **Scan output** names the standard only when it is not the default, and
+  writes no `[standards.<name>]` options: options shape the scan, not the
+  channels, and a `standard = ...` key must stay above every table, which
+  is easy to break by adding `[server]` at the top as the README says.
+  For other standards the line carries a comment saying so.
+- **`Service.quality`** is a float, higher is better.
+- **`DvbFamily`** hooks: `service_number()`, `is_tv(service_id, service)`,
+  `charset`, `fallback_major(multiplex)` (ISDB-T: the RF channel) and
+  `dvbv5_multiplex(entry)`. `decode_text()` takes the default character
+  set (EN 300 468: ISO 6937, approximated by ISO 8859-1; ISDB-T: ISO
+  8859-15).
+- **Import numbering**: numbers are tuples, so a service named
+  `38.02 OPA` is imported as `38.2`, as the scan and TVs number it, not
+  `38.02`. Everything else is byte-for-byte the same, checked against
+  the 1.0 output for the recorded captures and the dvbv5 sample.
+- **Frontend**: `Frontend.open(readonly=True)` reads the delivery systems
+  while the server is tuning, so `sintonia check` works next to it. An
+  adapter whose capabilities cannot be read passes the check.
+
+Verified on the TBS6814: all four adapters report ISDB-T; a scan of UHF
+15, 22, 29, 40 and 50 reads the same signal, C/N and error shares as 1.0;
+the server, built as an image, played 3.1 in a browser over HTTPS and
+changed channel with pre-warming across multiplexes.

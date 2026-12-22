@@ -32,7 +32,8 @@ the right lists the channels, and Up/Down changes channel.
 - **Channel scan built in**, numbering channels as a TV does.
 
 Sintonía supports **ISDB-T** (ISDB-Tb, used across much of Latin America)
-on the 6 MHz channel plan. It is built and tested with a TBS6814 quad tuner
+on the 6 MHz channel plan. Other standards can be added as plugins (see
+[Broadcast standards](#broadcast-standards)). It is built and tested with a TBS6814 quad tuner
 and an NVIDIA RTX 3060 in Costa Rica; VAAPI and QSV transcoding are
 supported but untested. See [docs/plan.md](https://github.com/kuralabs/sintonia/blob/main/docs/plan.md) for the design.
 
@@ -130,12 +131,49 @@ example.
 | `mediamtx.webrtc_udp_port` | `8189` | UDP port the video reaches clients on |
 | `mediamtx.webrtc_hosts` | `[]` | Extra addresses to offer clients (see below) |
 | `streams.idle_timeout` | `30` | Seconds without viewers before a channel stops |
+| `standard` | `'isdbt'` | Broadcast standard; keep it above every `[table]` |
+| `standards.isdbt.oneseg` | `false` | Scan and import: offer one-seg services |
 
 Each channel has a `number`, a `name`, the multiplex `frequency` in Hz and
 the `service_id`; the scan fills them in. `sintonia import channels.conf`
 converts a `dvbv5-scan` channel file instead:
 `docker run --rm -i ghcr.io/kuralabs/sintonia import /dev/stdin <
 channels.conf`.
+
+## Broadcast standards
+
+Each broadcast standard is a plugin: it says how to tune to its
+multiplexes, scan for them and number their channels, while the rest of
+Sintonía stays the same. `sintonia standards` lists the installed ones and
+their options. ISDB-T is built in and the default; a configuration for
+another standard names it, with its options under `[standards.<name>]`:
+
+```toml
+standard = 'dvbt'       # above every [table]
+
+[standards.dvbt]
+# the standard's options
+```
+
+`sintonia scan --standard NAME --set KEY=VALUE` scans with another
+standard and its options.
+
+A plugin is a Python package with a subclass of
+`sintonia.standards.base.Standard` (or of `DvbFamily`, for standards with
+DVB service information), registered in the `sintonia.standards` entry
+point group:
+
+```toml
+[project.entry-points."sintonia.standards"]
+dvbt = "sintonia_dvbt:DvbT"
+```
+
+The plugin API is provisional until a second standard is built on it.
+The [ISDB-T plugin](https://github.com/kuralabs/sintonia/blob/main/src/sintonia/standards/isdbt.py)
+is the example, and
+[features/multistandard/PLAN.md](https://github.com/kuralabs/sintonia/blob/main/features/multistandard/PLAN.md)
+the design. Support for DVB-T/T2 and ATSC is welcome, especially from
+someone who can receive them.
 
 ## Without the script
 
