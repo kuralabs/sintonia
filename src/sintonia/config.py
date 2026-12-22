@@ -34,12 +34,56 @@ from ferberus import Validator
 from objns import Namespace
 
 from . import standards
-from .transcode import PROFILES
+from .transcode import BITRATES, CODECS, FALLBACK, PROFILES
 
-HWACCELS = ['nvidia', 'vaapi', 'qsv', 'none']
+HWACCELS = ['auto', 'nvidia', 'vaapi', 'qsv', 'none']
+ENCODES = ['auto', 'hardware', 'software', 'off']
+DECODES = ['hardware', 'any']
 H264_PROFILES = ['high', 'main', 'baseline']
 
 BITRATE = r'^[0-9]+(\.[0-9]+)?[kKmM]?$'
+
+
+
+def _codec_schema(codec):
+    """
+    Settings of one codec. Every codec has the same; the defaults differ
+    only for the fallback codec, which every browser decodes: it may run on
+    the CPU when no GPU can encode it, and goes to every browser.
+
+    :param str codec: A codec of ``CODECS``.
+
+    :return: A ferberus schema.
+    :rtype: dict
+    """
+    schema = {
+        # 'auto': on the GPU when it can, else on the CPU for the fallback
+        # codec and off for the others.
+        'encode': {'type': 'string', 'default': 'auto', 'allowed': ENCODES},
+        # Which browsers get the codec: those decoding it in hardware, or
+        # any that can decode it.
+        'decode': {
+            'type': 'string',
+            'default': 'any' if codec == FALLBACK else 'hardware',
+            'allowed': DECODES,
+        },
+        'bitrates': {
+            'type': 'dict',
+            'default': {},
+            'schema': {
+                profile: {
+                    'type': 'string', 'default': bitrate, 'regex': BITRATE,
+                }
+                for profile, bitrate in BITRATES[codec].items()
+            },
+        },
+    }
+    if codec == 'h264':
+        schema['profile'] = {
+            'type': 'string', 'default': 'high', 'allowed': H264_PROFILES,
+        }
+    return schema
+
 
 CHANNEL_SCHEMA = {
     'number': {'type': 'string', 'required': True, 'empty': False},
@@ -96,7 +140,7 @@ SCHEMA = {
                 'default': '/usr/lib/jellyfin-ffmpeg/ffmpeg',
             },
             'hwaccel': {
-                'type': 'string', 'default': 'nvidia', 'allowed': HWACCELS,
+                'type': 'string', 'default': 'auto', 'allowed': HWACCELS,
             },
             'gpu': {'type': 'integer', 'default': 0, 'min': 0},
             'vaapi_device': {
@@ -124,21 +168,21 @@ SCHEMA = {
                     },
                 },
             },
-            # Video bitrate of each profile.
-            'bitrates': {
+            # Transcodes running at once, pre-warmed ones included: the
+            # GeForce limit of NVENC sessions (12 since driver 591.44).
+            'max_streams': {'type': 'integer', 'default': 12, 'min': 1},
+            # One table per codec, all with the same settings.
+            'codecs': {
                 'type': 'dict',
                 'default': {},
                 'schema': {
-                    name: {
-                        'type': 'string', 'default': profile.bitrate,
-                        'regex': BITRATE,
+                    codec: {
+                        'type': 'dict',
+                        'default': {},
+                        'schema': _codec_schema(codec),
                     }
-                    for name, profile in PROFILES.items()
+                    for codec in CODECS
                 },
-            },
-            'h264_profile': {
-                'type': 'string', 'default': 'high',
-                'allowed': H264_PROFILES,
             },
             'audio_bitrate': {
                 'type': 'string', 'default': '128k', 'regex': BITRATE,
@@ -330,6 +374,14 @@ def validate(document):
                 f'transcode.defaults.{platform}: {profile} is not in '
                 f'transcode.profiles ({", ".join(profiles)})'
             )
+
+    if transcode['hwaccel'] == 'none':
+        for codec, settings in transcode['codecs'].items():
+            if settings['encode'] == 'hardware':
+                raise ConfigError(
+                    f"transcode.codecs.{codec}.encode: 'hardware' needs a "
+                    "GPU, but transcode.hwaccel is 'none'"
+                )
 
     channels = normalized.pop('channels')
     config = Namespace(normalized)

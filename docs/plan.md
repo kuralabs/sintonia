@@ -90,14 +90,17 @@ more improvements. The image is published as `latest` from `main`.
 | Tuning | DVB ioctls from Python (`FE_SET_PROPERTY`, `FE_READ_STATUS`, `DTV_STAT_*`) |
 | Transcoding | jellyfin-ffmpeg 8.1+ (`jellyfin-ffmpeg8` from Jellyfin's apt repo) |
 | Delivery | MediaMTX, pinned release, checksum verified |
-| Video out | H.264 (NVENC), no B-frames, 0.5 s GOP; per-viewer quality profiles, 480p30 to 1080p60 (1.5 to 8 Mbit/s) |
+| Video out | AV1 where the browser decodes it, else H.264; on the GPU (NVENC) or the CPU (SVT-AV1, x264); no B-frames, 0.5 s GOP; per-viewer quality profiles, 480p30 to 1080p60 (1 to 8 Mbit/s) |
 | Audio out | Opus 48 kHz stereo 128 kbit/s, `dynaudnorm=f=100:g=5` levelling |
 | Frontend | Plain HTML, ES modules and CSS, no build step |
 | Tests | pytest, pytest-asyncio (no hardware needed) |
 
-`hwaccel` mirrors Jellyfin: `nvidia` (default), `vaapi`, `qsv`, or `none`
-(CPU `bwdif` + `libx264`). A missing GPU fails loudly at startup rather than
-silently falling back to the CPU.
+`hwaccel` mirrors Jellyfin: `nvidia`, `vaapi`, `qsv`, or `none` (CPU
+`bwdif`), plus `auto` (default), which takes the first that works and falls
+back to the CPU with a warning, so a first run works anywhere. Naming a GPU
+makes it required: a missing one fails loudly at startup. Each codec is
+encoded on that GPU or on the CPU, as `transcode.codecs.<codec>.encode`
+says (`features/av1/PLAN.md`).
 
 ## Configuration
 
@@ -109,16 +112,32 @@ port = 8080
 adapters = [0, 1, 2, 3]
 
 [transcode]
-hwaccel = 'nvidia'
+hwaccel = 'auto'            # nvidia | vaapi | qsv | none
 gpu = 1                     # device index; see the NVENC note above
 audio_normalize = true      # Costa Rican channels are badly levelled
 profiles = ['480p30', '720p30', '1080p30', '1080p60']
+max_streams = 12            # GeForce NVENC sessions
 
 [transcode.defaults]        # profile of a new viewer, per platform
 desktop = '1080p60'
 phone = '720p30'
 
-[transcode.bitrates]
+[transcode.codecs.av1]      # tried first
+encode = 'auto'             # auto | hardware | software | off
+decode = 'hardware'         # hardware | any
+
+[transcode.codecs.av1.bitrates]
+480p30 = '1M'
+720p30 = '2M'
+1080p30 = '3.5M'
+1080p60 = '5.5M'
+
+[transcode.codecs.h264]     # the fallback
+encode = 'auto'
+decode = 'any'
+profile = 'high'
+
+[transcode.codecs.h264.bitrates]
 480p30 = '1.5M'
 720p30 = '3M'
 1080p30 = '5M'

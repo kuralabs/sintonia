@@ -30,13 +30,21 @@ def test_defaults():
     assert config.server.port == 8080
     assert config.tuners.adapters == []
     assert config.tuners.prewarm is True
-    assert config.transcode.hwaccel == 'nvidia'
+    assert config.transcode.hwaccel == 'auto'
+    assert config.transcode.max_streams == 12
     assert list(config.transcode.profiles) == [
         '480p30', '720p30', '1080p30', '1080p60',
     ]
     assert config.transcode.defaults.desktop == '1080p60'
     assert config.transcode.defaults.phone == '720p30'
-    assert config.transcode.bitrates['480p30'] == '1.5M'
+    av1, h264 = config.transcode.codecs.av1, config.transcode.codecs.h264
+    # The same settings for every codec; the fallback (H.264) goes to every
+    # browser.
+    assert (av1.encode, av1.decode) == ('auto', 'hardware')
+    assert (h264.encode, h264.decode) == ('auto', 'any')
+    assert av1.bitrates['1080p60'] == '5.5M'
+    assert h264.bitrates['480p30'] == '1.5M'
+    assert h264.profile == 'high'
     assert config.transcode.audio_normalize is True
     assert config.channels[0].name == 'Canal 6 HD'
     assert config.channels[0].bandwidth == 6000000
@@ -82,9 +90,9 @@ def test_rejects_duplicated_adapters():
 
 
 def test_bitrate_format():
-    with pytest.raises(ConfigError, match='bitrates.480p30'):
+    with pytest.raises(ConfigError, match='av1.bitrates.480p30'):
         validate({
-            'transcode': {'bitrates': {'480p30': 'fast'}},
+            'transcode': {'codecs': {'av1': {'bitrates': {'480p30': 'fast'}}}},
             'channels': [CHANNEL],
         })
 
@@ -94,7 +102,19 @@ def test_bitrate_format():
     ({'video_bitrate': '8M'}, 'transcode.video_bitrate: unknown field'),
     ({'profiles': ['720p60']}, 'unallowed value 720p60'),
     ({'profiles': []}, 'min length is 1'),
-    ({'bitrates': {'720p60': '1M'}}, 'bitrates.720p60: unknown field'),
+    ({'codecs': {'h264': {'bitrates': {'720p60': '1M'}}}},
+     'bitrates.720p60: unknown field'),
+    ({'bitrates': {'480p30': '1M'}}, 'transcode.bitrates: unknown field'),
+    ({'h264_profile': 'main'}, 'transcode.h264_profile: unknown field'),
+    ({'codecs': {'hevc': {}}}, 'transcode.codecs.hevc: unknown field'),
+    ({'codecs': {'av1': {'profile': 'main'}}},
+     'transcode.codecs.av1.profile: unknown field'),
+    ({'codecs': {'av1': {'encode': 'gpu'}}}, 'unallowed value gpu'),
+    ({'codecs': {'h264': {'decode': 'software'}}},
+     'unallowed value software'),
+    ({'max_streams': 0}, 'min value is 1'),
+    ({'hwaccel': 'none', 'codecs': {'av1': {'encode': 'hardware'}}},
+     "av1.encode: 'hardware' needs a GPU"),
     ({'profiles': ['720p30', '720p30'],
       'defaults': {'desktop': '720p30', 'phone': '720p30'}},
      'lists a profile twice'),
@@ -144,3 +164,12 @@ def test_load_bad_toml(tmp_path):
     path.write_text('[server\n')
     with pytest.raises(ConfigError, match='not valid TOML'):
         load(path)
+
+
+def test_h264_may_go_to_hardware_decoders_only():
+    # Allowed, for deployments that want it; startup warns about it.
+    config = validate({
+        'transcode': {'codecs': {'h264': {'decode': 'hardware'}}},
+        'channels': [CHANNEL],
+    })
+    assert config.transcode.codecs.h264.decode == 'hardware'

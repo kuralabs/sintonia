@@ -29,7 +29,7 @@ from pathlib import Path
 from objns import Namespace
 
 from . import __version__, standards
-from .checks import CheckError, preflight
+from .checks import CheckError, nvenc_sessions, preflight, summary
 from .config import ConfigError, load, options
 from .scan import import_channels, parse, to_toml
 
@@ -77,9 +77,9 @@ def serve(args):
 
     config, adapters = _load_checked(args.config)
     log.info(
-        'sintonia %s: %d channels, tuners %s, %s transcoding',
+        'sintonia %s: %d channels, tuners %s, %s',
         __version__, len(config.channels),
-        ', '.join(map(str, adapters)), config.transcode.hwaccel,
+        ', '.join(map(str, adapters)), summary(config.transcode),
     )
     uvicorn.run(
         create_app(config, adapters),
@@ -95,8 +95,15 @@ def check(args):
     print(
         f'ok: {len(config.channels)} channels, tuners '
         f'{", ".join(map(str, adapters))}, '
-        f'{config.transcode.hwaccel} transcoding works'
+        f'{summary(config.transcode)}'
     )
+    if config.transcode.hwaccel == 'nvidia':
+        sessions = nvenc_sessions()
+        if sessions is not None:
+            # Other programs' sessions count toward the driver's limit.
+            print('NVENC sessions open now: ' + ', '.join(
+                f'GPU {gpu}: {count}' for gpu, count in sessions.items()
+            ))
 
 
 def health(args):

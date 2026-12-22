@@ -462,6 +462,12 @@ body.pane-collapsed .pane {
     gap: 2px 8px;
 }
 
+/* What this viewer gets: codec, profile, and CPU when encoded there. */
+.tuners li.video {
+    padding-bottom: 6px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
 .tuners b {
     display: inline-flex;
     align-items: center;

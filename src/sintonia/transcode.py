@@ -14,28 +14,58 @@
 
 """
 ffmpeg command lines: one service of a multiplex (read from stdin) to
-browser-friendly H.264 + Opus, published to MediaMTX over RTSP.
+browser-friendly video (AV1 or H.264) and Opus audio, published to
+MediaMTX over RTSP.
 
 Broadcast video is interlaced, so it is always deinterlaced; audio is
 AAC-LATM, which browsers cannot play, so it is always re-encoded. The
 settings come from the measurements in ``docs/spike.md``.
+
+Decoding, deinterlacing and scaling run on the GPU of ``hwaccel``; each
+codec is encoded on the GPU (``hardware``) or on the CPU (``software``),
+after downloading the frames.
 """
 
 from collections import namedtuple
 
 #: A quality profile: the largest picture (smaller sources are not
-#: upscaled), the frame rate, whether to deinterlace at field rate (one
-#: frame per field) or frame rate, and the default video bitrate.
-Profile = namedtuple(
-    'Profile', ('width', 'height', 'fps', 'field_rate', 'bitrate'),
-)
+#: upscaled), the frame rate, and whether to deinterlace at field rate
+#: (one frame per field) or frame rate.
+Profile = namedtuple('Profile', ('width', 'height', 'fps', 'field_rate'))
 
 PROFILES = {
-    '480p30': Profile(854, 480, 30, False, '1.5M'),
-    '720p30': Profile(1280, 720, 30, False, '3M'),
-    '1080p30': Profile(1920, 1080, 30, False, '5M'),
-    '1080p60': Profile(1920, 1080, 60, True, '8M'),
+    '480p30': Profile(854, 480, 30, False),
+    '720p30': Profile(1280, 720, 30, False),
+    '1080p30': Profile(1920, 1080, 30, False),
+    '1080p60': Profile(1920, 1080, 60, True),
 }
+
+#: Codecs, in the order browsers try them: the most efficient first. The
+#: last is the fallback, which every browser decodes.
+CODECS = ('av1', 'h264')
+FALLBACK = CODECS[-1]
+
+#: Default video bitrate of each codec and profile.
+BITRATES = {
+    'av1': {
+        '480p30': '1M', '720p30': '2M', '1080p30': '3.5M',
+        '1080p60': '5.5M',
+    },
+    'h264': {
+        '480p30': '1.5M', '720p30': '3M', '1080p30': '5M', '1080p60': '8M',
+    },
+}
+
+#: Hardware encoders, by codec and ``hwaccel``.
+HARDWARE_ENCODERS = {
+    'av1': {'nvidia': 'av1_nvenc', 'vaapi': 'av1_vaapi', 'qsv': 'av1_qsv'},
+    'h264': {
+        'nvidia': 'h264_nvenc', 'vaapi': 'h264_vaapi', 'qsv': 'h264_qsv',
+    },
+}
+
+#: CPU encoders, by codec.
+SOFTWARE_ENCODERS = {'av1': 'libsvtav1', 'h264': 'libx264'}
 
 # Broadcasts are 1080 lines at most: no scaling at that size.
 MAX_HEIGHT = 1080
@@ -52,6 +82,24 @@ PROBE_THOROUGH = ['-analyzeduration', '3M', '-probesize', '8M']
 NORMALIZE = 'dynaudnorm=f=100:g=5'
 
 CPU_PRESET = 'veryfast'
+# SVT-AV1: preset 10 keeps 1080p60 above real time on a few cores; low
+# delay prediction (no frames from the future) and constant bitrate.
+SVTAV1_PRESET = '10'
+SVTAV1_PARAMS = 'pred-struct=1:rc=2'
+
+
+def offered(transcode):
+    """
+    The codecs offered to browsers, best first.
+
+    :param transcode: The ``transcode`` configuration section, resolved
+     (see :func:`sintonia.checks.resolve`).
+    :type transcode: objns.Namespace
+
+    :return: Codec names.
+    :rtype: list
+    """
+    return [c for c in CODECS if transcode.codecs[c].encode != 'off']
 
 
 def _maxrate(bitrate):
@@ -86,37 +134,23 @@ def _fit(width, height):
     )
 
 
-def _video(transcode, name):
+def _decode(transcode, profile):
     """
-    Input options, filter chain and encoder options for the video.
+    Input options and filter chain: decoding, deinterlacing and scaling,
+    on the GPU of ``hwaccel`` or on the CPU.
 
-    :param transcode: The ``transcode`` configuration section.
+    :param transcode: The ``transcode`` configuration section, resolved.
     :type transcode: objns.Namespace
-    :param str name: The quality profile, a key of ``PROFILES``.
+    :param str profile: The quality profile, a key of ``PROFILES``.
 
-    :return: ``(input options, filter, encoder options)``.
+    :return: ``(input options, filter)``.
     :rtype: tuple
     """
-    width, height, fps, field_rate, _ = PROFILES[name]
+    width, height, _, field_rate = PROFILES[profile]
     scale = height < MAX_HEIGHT
-    gop = str(fps // 2)
-    profile = transcode.h264_profile
-    bitrate = transcode.bitrates[name]
-    rate = [
-        '-b:v', bitrate,
-        '-maxrate', _maxrate(bitrate),
-        '-bufsize', _maxrate(bitrate),
-    ]
-    # No B-frames (WebRTC), a short GOP so new viewers start quickly, and
-    # no more frames than the profile's rate (a progressive 60 fps source
-    # in a 30 fps profile). The cap is the NTSC rate broadcasts use
-    # (29.97), so that 29.97 fps sources are not thinned to 30; 25 and 50
-    # fps sources are below it.
-    common = ['-g', gop, '-bf', '0', '-fpsmax', f'{fps * 1000}/1001']
-
     hwaccel = transcode.hwaccel
+
     if hwaccel == 'nvidia':
-        gpu = str(transcode.gpu)
         mode = 'send_field' if field_rate else 'send_frame'
         # hwupload passes CUDA frames through untouched, and uploads
         # software frames: on a weak signal the decoder can run out of
@@ -126,13 +160,11 @@ def _video(transcode, name):
         if scale:
             vf += f',scale_cuda={_fit(width, height)}'
         return (
-            ['-init_hw_device', f'cuda=cu:{gpu}', '-filter_hw_device', 'cu',
+            ['-init_hw_device', f'cuda=cu:{transcode.gpu}',
+             '-filter_hw_device', 'cu',
              '-hwaccel', 'cuda', '-hwaccel_device', 'cu',
              '-hwaccel_output_format', 'cuda'],
             vf,
-            ['-c:v', 'h264_nvenc', '-gpu', gpu, '-preset', 'p4',
-             '-tune', 'll', '-profile:v', profile, '-forced-idr', '1',
-             *rate, *common],
         )
 
     if hwaccel == 'vaapi':
@@ -144,7 +176,6 @@ def _video(transcode, name):
             ['-hwaccel', 'vaapi', '-hwaccel_device', transcode.vaapi_device,
              '-hwaccel_output_format', 'vaapi'],
             vf,
-            ['-c:v', 'h264_vaapi', '-profile:v', profile, *rate, *common],
         )
 
     if hwaccel == 'qsv':
@@ -158,30 +189,96 @@ def _video(transcode, name):
             ['-hwaccel', 'qsv', '-qsv_device', transcode.vaapi_device,
              '-hwaccel_output_format', 'qsv'],
             vf,
-            ['-c:v', 'h264_qsv', '-profile:v', profile, '-low_power', '0',
-             *rate, *common],
         )
 
-    # CPU fallback.
     mode = 'send_field' if field_rate else 'send_frame'
     vf = f'bwdif=mode={mode}:parity=auto:deint=interlaced'
     if scale:
         vf += f',scale={_fit(width, height)}'
-    return (
-        [],
-        vf,
-        ['-c:v', 'libx264', '-preset', CPU_PRESET, '-tune', 'zerolatency',
-         '-profile:v', profile, *rate, *common],
-    )
+    return [], vf
 
 
-def command(transcode, profile, service_id, audio, url, thorough=False):
+def _encode(transcode, profile, codec):
+    """
+    Encoder options for a codec, on the GPU or the CPU as resolved.
+
+    :param transcode: The ``transcode`` configuration section, resolved.
+    :type transcode: objns.Namespace
+    :param str profile: The quality profile, a key of ``PROFILES``.
+    :param str codec: A codec of ``CODECS``.
+
+    :return: Encoder options.
+    :rtype: list
+    """
+    fps = PROFILES[profile].fps
+    settings = transcode.codecs[codec]
+    bitrate = settings.bitrates[profile]
+    rate = [
+        '-b:v', bitrate,
+        '-maxrate', _maxrate(bitrate),
+        '-bufsize', _maxrate(bitrate),
+    ]
+    # No B-frames (WebRTC), a short GOP so new viewers start quickly, and
+    # no more frames than the profile's rate (a progressive 60 fps source
+    # in a 30 fps profile). The cap is the NTSC rate broadcasts use
+    # (29.97), so that 29.97 fps sources are not thinned to 30; 25 and 50
+    # fps sources are below it.
+    common = ['-g', str(fps // 2), '-bf', '0',
+              '-fpsmax', f'{fps * 1000}/1001']
+    h264 = ['-profile:v', settings.profile] if codec == 'h264' else []
+
+    if settings.encode == 'hardware':
+        hwaccel = transcode.hwaccel
+        encoder = HARDWARE_ENCODERS[codec][hwaccel]
+        if hwaccel == 'nvidia':
+            return ['-c:v', encoder, '-gpu', str(transcode.gpu),
+                    '-preset', 'p4', '-tune', 'll', *h264,
+                    '-forced-idr', '1', *rate, *common]
+        if hwaccel == 'qsv':
+            return ['-c:v', encoder, *h264, '-low_power', '0', *rate,
+                    *common]
+        return ['-c:v', encoder, *h264, *rate, *common]
+
+    if codec == 'av1':
+        # SVT-AV1 has no B-frames to turn off, and does constant bitrate
+        # with -b:v alone.
+        return ['-c:v', 'libsvtav1', '-preset', SVTAV1_PRESET,
+                '-svtav1-params', SVTAV1_PARAMS, '-b:v', bitrate,
+                '-g', str(fps // 2), '-fpsmax', f'{fps * 1000}/1001']
+    return ['-c:v', 'libx264', '-preset', CPU_PRESET, '-tune', 'zerolatency',
+            *h264, *rate, *common]
+
+
+def _video(transcode, profile, codec):
+    """
+    Input options, filter chain and encoder options for the video.
+
+    :param transcode: The ``transcode`` configuration section, resolved.
+    :type transcode: objns.Namespace
+    :param str profile: The quality profile, a key of ``PROFILES``.
+    :param str codec: A codec of ``CODECS``.
+
+    :return: ``(input options, filter, encoder options)``.
+    :rtype: tuple
+    """
+    hw_input, vf = _decode(transcode, profile)
+    if (transcode.hwaccel != 'none'
+            and transcode.codecs[codec].encode == 'software'):
+        # From GPU memory to the CPU encoder.
+        vf += ',hwdownload,format=nv12'
+    return hw_input, vf, _encode(transcode, profile, codec)
+
+
+def command(transcode, profile, codec, service_id, audio, url,
+            thorough=False):
     """
     Build the ffmpeg command for one service.
 
-    :param transcode: The ``transcode`` configuration section.
+    :param transcode: The ``transcode`` configuration section, resolved
+     (see :func:`sintonia.checks.resolve`).
     :type transcode: objns.Namespace
     :param str profile: Quality profile, a key of ``PROFILES``.
+    :param str codec: Video codec, one of ``CODECS``.
     :param int service_id: MPEG-TS program number of the service.
     :param int audio: Index of the audio track within the service.
     :param str url: RTSP URL to publish to.
@@ -191,7 +288,9 @@ def command(transcode, profile, service_id, audio, url, thorough=False):
     :return: The command, as an argument list.
     :rtype: list
     """
-    hw_input, vf, video_encoder = _video(transcode, profile)
+    hw_input, vf, video_encoder = _video(transcode, profile, codec)
+    # ffmpeg's RTP packetizer for AV1 follows a draft specification.
+    strict = ['-strict', 'experimental'] if codec == 'av1' else []
     af = 'aresample=async=1'
     if transcode.audio_normalize:
         af += f',{NORMALIZE}'
@@ -211,5 +310,6 @@ def command(transcode, profile, service_id, audio, url, thorough=False):
         '-af', af,
         '-ac', '2', '-ar', '48000',
         '-c:a', 'libopus', '-b:a', transcode.audio_bitrate,
+        *strict,
         '-f', 'rtsp', '-rtsp_transport', 'tcp', url,
     ]

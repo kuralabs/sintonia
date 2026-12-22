@@ -34,6 +34,7 @@ from starlette.staticfiles import StaticFiles
 from . import __version__
 from .mediamtx import MediaMTX
 from .streams import Manager, StreamError, path_name
+from .transcode import offered
 
 log = logging.getLogger(__name__)
 
@@ -42,8 +43,9 @@ SSE_PING = 15
 
 WATCH_SCHEMA = {
     'channel': {'type': 'string', 'required': True, 'empty': False},
-    # Checked against the offered profiles by the manager.
+    # Checked against the offered profiles and codecs by the manager.
     'profile': {'type': 'string', 'nullable': True, 'default': None},
+    'codec': {'type': 'string', 'nullable': True, 'default': None},
     'tuner': {
         'default': 'auto',
         'anyof': [
@@ -76,6 +78,12 @@ async def config_endpoint(request):
         'tuners': [t.adapter for t in state.manager.tuners],
         'profiles': list(state.config.transcode.profiles),
         'defaults': dict(state.config.transcode.defaults),
+        # Best first: browsers take the first they decode as asked.
+        'codecs': [
+            {'name': codec,
+             'decode': state.config.transcode.codecs[codec].decode}
+            for codec in offered(state.config.transcode)
+        ],
     })
 
 
@@ -131,7 +139,7 @@ async def watch_endpoint(request):
     body = validator.document
     try:
         path = await request.app.state.manager.watch(
-            body['channel'], body['tuner'], body['profile'],
+            body['channel'], body['tuner'], body['profile'], body['codec'],
         )
     except StreamError as e:
         log.warning('watch %s: %s', body['channel'], e)
@@ -230,9 +238,10 @@ def create_app(config, adapters, mediamtx=None, manager=None):
         app.state.mediamtx = mediamtx
         app.state.manager = manager
         app.state.paths = {
-            path_name(c.number, profile)
+            path_name(c.number, profile, codec)
             for c in config.channels
             for profile in config.transcode.profiles
+            for codec in offered(config.transcode)
         }
         app.state.http = httpx.AsyncClient(timeout=10)
         await mediamtx.start()

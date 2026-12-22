@@ -36,6 +36,10 @@ const TEXT = {
         noChannels: 'No channels configured',
         retry: 'Connection lost, retrying…',
         offline: 'Server unreachable, retrying…',
+        video: 'Video',
+        cpu: 'CPU',
+        cannotPlay: 'This browser cannot play any of the video formats '
+            + 'this server offers',
     },
     es: {
         unmute: 'Toque para activar el sonido',
@@ -56,15 +60,26 @@ const TEXT = {
         noChannels: 'No hay canales configurados',
         retry: 'Se perdió la conexión, reintentando…',
         offline: 'No se alcanza el servidor, reintentando…',
+        video: 'Vídeo',
+        cpu: 'CPU',
+        cannotPlay: 'Este navegador no puede reproducir ninguno de los '
+            + 'formatos de vídeo que ofrece este servidor',
     },
 };
-// Quality profiles: a short name, and the details. The names read the
-// same in Spanish.
+
+// Quality profiles: a short name, the details, and the largest picture.
+// The names read the same in Spanish.
 const PROFILES = {
-    '480p30': ['SD', '480p · 30 fps'],
-    '720p30': ['HD', '720p · 30 fps'],
-    '1080p30': ['Full HD', '1080p · 30 fps'],
-    '1080p60': ['Full HD 60', '1080p · 60 fps'],
+    '480p30': ['SD', '480p · 30 fps', 854, 480, 30],
+    '720p30': ['HD', '720p · 30 fps', 1280, 720, 30],
+    '1080p30': ['Full HD', '1080p · 30 fps', 1920, 1080, 30],
+    '1080p60': ['Full HD 60', '1080p · 60 fps', 1920, 1080, 60],
+};
+
+// Video codecs: WebRTC MIME type and display name.
+const CODECS = {
+    av1: ['video/AV1', 'AV1'],
+    h264: ['video/H264', 'H.264'],
 };
 
 const LANG = navigator.language.toLowerCase().startsWith('es') ? 'es' : 'en';
@@ -89,6 +104,11 @@ const state = {
     server: { tuners: [], streams: [] },
     profiles: [],
     profile: null,
+    // Offered codecs, best first ({name, decode}), and the one in use.
+    codecs: [],
+    codec: null,
+    // The current stream has shown a frame.
+    played: false,
 };
 
 function load(key, fallback) {
@@ -206,7 +226,7 @@ function streamsByNumber(streams) {
 function currentStream(byNumber) {
     const current = state.channels[state.index];
     return current && (byNumber.get(current.number) || [])
-        .find((s) => s.profile === state.profile);
+        .find((s) => s.profile === state.profile && s.codec === state.codec);
 }
 
 function renderServerState() {
@@ -285,8 +305,24 @@ function renderSignal(tuners, byNumber) {
     $('signal-text').textContent = level === null
         ? (tuner ? T[tuner.state] : '') : T.quality[level];
 
-    // Details: every tuner, what it carries and how well it receives.
-    $('tuners').replaceChildren(...tuners.map((t) => {
+    // Details: what this viewer gets, then every tuner, what it carries
+    // and how well it receives.
+    const rows = [];
+    if (stream) {
+        const row = document.createElement('li');
+        row.className = 'video';
+        const name = document.createElement('b');
+        name.textContent = T.video;
+        const text = document.createElement('span');
+        text.textContent = [
+            (CODECS[stream.codec] || [null, stream.codec])[1],
+            (PROFILES[stream.profile] || [stream.profile])[0],
+            ...(stream.cpu ? [T.cpu] : []),
+        ].join(' · ');
+        row.append(name, text);
+        rows.push(row);
+    }
+    $('tuners').replaceChildren(...rows, ...tuners.map((t) => {
         const row = document.createElement('li');
         row.className = t.state;
         const name = document.createElement('b');
@@ -344,12 +380,21 @@ async function tune(channel) {
         state.session.stop();
         state.session = null;
     }
+    state.played = false;
     try {
+        const codec = await chooseCodec();
+        if (generation !== state.generation) {
+            return;
+        }
+        if (!codec) {
+            throw new Error(T.cannotPlay);
+        }
+        state.codec = codec;
         const response = await fetch('/api/watch', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                channel: channel.number, profile: state.profile,
+                channel: channel.number, profile: state.profile, codec,
             }),
         });
         const body = await response.json();
@@ -361,13 +406,28 @@ async function tune(channel) {
         }
         const session = new WhepSession(video);
         session.onfailure = () => {
-            if (generation === state.generation) {
-                showMessage(T.retry);
-                setTimeout(() => select(state.index), RETRY_MS);
+            if (generation !== state.generation) {
+                return;
             }
+            // Never showed a frame: try the next codec, if any.
+            if (!state.played && codecFailed(codec)) {
+                select(state.index);
+                return;
+            }
+            showMessage(T.retry);
+            setTimeout(() => select(state.index), RETRY_MS);
         };
         state.session = session;
-        await session.play(body.whep);
+        try {
+            await session.play(body.whep);
+        } catch (error) {
+            // The browser and MediaMTX could not agree on the codec.
+            if (generation === state.generation && codecFailed(codec)) {
+                select(state.index);
+                return;
+            }
+            throw error;
+        }
         if (generation !== state.generation) {
             session.stop();
         }
@@ -382,6 +442,7 @@ async function tune(channel) {
 }
 
 video.addEventListener('playing', () => {
+    state.played = true;
     const channel = state.channels[state.index];
     if (channel) {
         showBanner(channel, false);
@@ -436,6 +497,73 @@ function renderSound() {
 }
 
 video.addEventListener('volumechange', renderSound);
+
+/* Codec ----------------------------------------------------------------- */
+
+// Codecs that failed in this browser, this session: they are skipped.
+function failedCodecs() {
+    try {
+        return JSON.parse(sessionStorage.getItem(`${STORE}failedCodecs`))
+            || [];
+    } catch {
+        return [];
+    }
+}
+
+// A codec failed to play: skip it from now on, unless it is the last one
+// offered (nothing to fall back to). Returns whether to try another.
+function codecFailed(codec) {
+    const last = state.codecs[state.codecs.length - 1];
+    if (!last || codec === last.name) {
+        return false;
+    }
+    const failed = failedCodecs();
+    if (!failed.includes(codec)) {
+        failed.push(codec);
+        sessionStorage.setItem(`${STORE}failedCodecs`,
+                               JSON.stringify(failed));
+    }
+    return true;
+}
+
+// Whether this browser decodes a codec as the server asks: at all
+// ('any'), or in hardware ('hardware'), at the current profile.
+async function decodes(codec) {
+    const [mime] = CODECS[codec.name] || [];
+    const capabilities = window.RTCRtpReceiver?.getCapabilities?.('video');
+    if (!mime || !capabilities?.codecs.some(
+        (c) => c.mimeType.toLowerCase() === mime.toLowerCase(),
+    )) {
+        return false;
+    }
+    if (codec.decode !== 'hardware') {
+        return true;
+    }
+    const [, , width, height, framerate] = PROFILES[state.profile]
+        || PROFILES['1080p60'];
+    try {
+        const info = await navigator.mediaCapabilities.decodingInfo({
+            type: 'webrtc',
+            video: { contentType: mime, width, height, framerate,
+                     bitrate: 5000000 },
+        });
+        return info.supported && info.powerEfficient;
+    } catch {
+        // No way to tell: not known to be in hardware.
+        return false;
+    }
+}
+
+// The best codec this browser decodes as asked, or null.
+async function chooseCodec() {
+    const failed = failedCodecs();
+    for (const codec of state.codecs) {
+        if (!failed.includes(codec.name) && await decodes(codec)) {
+            return codec.name;
+        }
+    }
+    return null;
+}
 
 /* Quality --------------------------------------------------------------- */
 
@@ -725,7 +853,8 @@ function connectEvents() {
         const notice = JSON.parse(event.data);
         const current = state.channels[state.index];
         if (current && notice.channel === current.number
-                && (!notice.profile || notice.profile === state.profile)) {
+                && (!notice.profile || notice.profile === state.profile)
+                && (!notice.codec || notice.codec === state.codec)) {
             showToast(notice.message);
             // Our tuner was taken: get the channel back on another one.
             setTimeout(() => select(state.index), 500);
@@ -764,6 +893,7 @@ async function start() {
     state.channels = config.channels;
     renderChannels();
     setupQuality(config);
+    state.codecs = config.codecs || [];
 
     toggleDetails(load('details', false));
 

@@ -53,9 +53,9 @@ MUX_C = Multiplex(629142857, 'UHF 40')
 
 
 def test_path_name():
-    assert path_name('6.1', '1080p60') == 'ch-6-1-1080p60'
-    assert path_name('Canal 7', '480p30') == 'ch-canal-7-480p30'
-    assert path_name('  15.1  ', '720p30') == 'ch-15-1-720p30'
+    assert path_name('6.1', '1080p60', 'av1') == 'ch-6-1-1080p60-av1'
+    assert path_name('Canal 7', '480p30', 'h264') == 'ch-canal-7-480p30-h264'
+    assert path_name('  15.1  ', '720p30', 'h264') == 'ch-15-1-720p30-h264'
 
 
 def test_reuses_tuner_on_same_multiplex():
@@ -211,7 +211,7 @@ def test_tuner_snapshot_reports_the_multiplex():
 # Quality profiles
 
 
-def manager(**transcode):
+def manager(av1='software', **transcode):
     from sintonia.config import validate
     from sintonia.streams import Manager
 
@@ -221,18 +221,38 @@ def manager(**transcode):
                      ('7.1', 521142857), ('15.1', 479142857))
     ]
     config = validate({'transcode': transcode, 'channels': channels})
+    # As startup resolves it.
+    config.transcode.hwaccel = 'nvidia'
+    config.transcode.codecs.av1.encode = av1
+    config.transcode.codecs.h264.encode = 'hardware'
     return Manager(config, None, [0, 1, 2, 3])
 
 
 class Watched:
-    def __init__(self, manager, number, profile, tuner):
+    def __init__(self, manager, number, profile, codec, tuner, viewers=1,
+                 prewarm=False, started=0.0):
         self.channel = manager.channels[number]
         self.profile = profile
-        self.key = (number, profile)
+        self.codec = codec
+        self.key = (number, profile, codec)
         self.tuner = tuner
-        self.viewers = 1
-        self.prewarm = False
+        self.viewers = viewers
+        self.prewarm = prewarm
+        self.pending = False
+        self.started = started
         self.last_viewed = 0.0
+        self.stopped = False
+
+    def __str__(self):
+        return str(self.key)
+
+    async def stop(self):
+        self.stopped = True
+
+
+def add(streams, *watched):
+    for stream in watched:
+        streams.streams[stream.key] = stream
 
 
 async def test_watch_refuses_profiles_not_offered():
@@ -243,25 +263,100 @@ async def test_watch_refuses_profiles_not_offered():
     assert info.value.status == 400
 
 
-async def test_neighbours_are_warmed_at_the_viewers_profile():
+async def test_watch_refuses_codecs_not_offered():
+    streams = manager(av1='off')
+    with pytest.raises(StreamError) as info:
+        await streams.watch('6.1', codec='av1')
+    assert info.value.status == 400
+    assert 'codec av1 is not offered' in str(info.value)
+
+
+async def test_watch_defaults_to_the_fallback_codec(monkeypatch):
+    streams = manager()
+    asked = []
+
+    async def ensure(key, requested, prewarm, thorough=None):
+        asked.append(key)
+        raise StreamError('stop here', 500)
+
+    monkeypatch.setattr(streams, '_ensure', ensure)
+    with pytest.raises(StreamError):
+        await streams.watch('6.1')
+    with pytest.raises(StreamError):
+        await streams.watch('6.1', profile='480p30', codec='av1')
+    assert asked == [('6.1', '1080p60', 'h264'), ('6.1', '480p30', 'av1')]
+
+
+async def test_neighbours_are_warmed_at_the_viewers_profile_and_codec():
     streams = manager()
     first, second = streams.tuners[:2]
     first.reserve(streams.multiplexes['6.1'])
     second.reserve(streams.multiplexes['15.1'])
-    for watched in (Watched(streams, '6.1', '1080p60', first),
-                    Watched(streams, '15.1', '480p30', second)):
-        streams.streams[watched.key] = watched
+    add(streams, Watched(streams, '6.1', '1080p60', 'h264', first),
+        Watched(streams, '15.1', '480p30', 'av1', second))
     plan, to_tune = await streams._plan_prewarm()
     # 6.1 and 15.1 are watched; 4.1 and 7.1 are next to both (the list
-    # wraps around), and are warmed at both viewers' profiles.
+    # wraps around), and are warmed as both viewers watch.
     assert sorted(key for key, _ in plan) == [
-        ('4.1', '1080p60'), ('4.1', '480p30'),
-        ('7.1', '1080p60'), ('7.1', '480p30'),
+        ('4.1', '1080p60', 'h264'), ('4.1', '480p30', 'av1'),
+        ('7.1', '1080p60', 'h264'), ('7.1', '480p30', 'av1'),
     ]
-    # Both profiles of a multiplex share one tuner, and 7.1, on the
+    # Both streams of a multiplex share one tuner, and 7.1, on the
     # multiplex of 6.1, uses the tuner already on it.
     tuners = {key: tuner for key, tuner in plan}
-    assert tuners[('4.1', '1080p60')] is tuners[('4.1', '480p30')]
-    assert tuners[('7.1', '480p30')] is first
-    assert tuners[('7.1', '1080p60')] is first
-    assert list(to_tune.values()) == [('4.1', '1080p60')]
+    assert tuners[('4.1', '1080p60', 'h264')] \
+        is tuners[('4.1', '480p30', 'av1')]
+    assert tuners[('7.1', '480p30', 'av1')] is first
+    assert tuners[('7.1', '1080p60', 'h264')] is first
+    assert list(to_tune.values()) == [('4.1', '1080p60', 'h264')]
+
+
+async def test_prewarming_stays_within_max_streams():
+    streams = manager(max_streams=3)
+    first, second = streams.tuners[:2]
+    first.reserve(streams.multiplexes['6.1'])
+    second.reserve(streams.multiplexes['15.1'])
+    add(streams, Watched(streams, '6.1', '1080p60', 'h264', first),
+        Watched(streams, '15.1', '480p30', 'av1', second))
+    plan, _ = await streams._plan_prewarm()
+    assert len(plan) == 1
+
+
+async def test_a_viewer_stops_a_prewarmed_stream_at_the_limit():
+    streams = manager(max_streams=3)
+    tuner = streams.tuners[0]
+    tuner.reserve(streams.multiplexes['6.1'])
+    watched = Watched(streams, '6.1', '1080p60', 'h264', tuner)
+    newer = Watched(streams, '7.1', '1080p60', 'h264', tuner, viewers=0,
+                    prewarm=True, started=20.0)
+    older = Watched(streams, '4.1', '1080p60', 'h264', tuner, viewers=0,
+                    prewarm=True, started=10.0)
+    add(streams, watched, newer, older)
+
+    await streams._make_room(prewarm=False)
+    assert older.stopped and not newer.stopped and not watched.stopped
+    assert older.key not in streams.streams
+
+    # Below the limit now: nothing else stops.
+    await streams._make_room(prewarm=False)
+    assert not newer.stopped
+
+
+async def test_no_room_past_the_limit():
+    streams = manager(max_streams=2)
+    tuner = streams.tuners[0]
+    tuner.reserve(streams.multiplexes['6.1'])
+    add(streams,
+        Watched(streams, '6.1', '1080p60', 'h264', tuner),
+        Watched(streams, '7.1', '1080p60', 'h264', tuner, viewers=0,
+                prewarm=True))
+    # A pre-warm never stops another.
+    with pytest.raises(StreamError) as info:
+        await streams._make_room(prewarm=True)
+    assert info.value.status == 503
+
+    # Only viewers left: a new viewer is refused, clearly.
+    streams.streams[('7.1', '1080p60', 'h264')].viewers = 1
+    with pytest.raises(StreamError, match='max_streams') as info:
+        await streams._make_room(prewarm=False)
+    assert info.value.status == 503
