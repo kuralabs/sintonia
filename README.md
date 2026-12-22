@@ -256,7 +256,7 @@ use the DNS challenge, which needs no inbound connection.
 | Previous / next channel | Up / Down | Swipe down / up on the video |
 | Fullscreen | F, double-click, or the corner button | Corner button |
 | Show / hide the channel list | P, or the top-right button | Top-right button |
-| Mute | M | |
+| Mute / sound on | M, or the speaker button | Speaker button |
 | Signal details | I, or click the signal row | Tap the signal row |
 
 Tuners are chosen automatically: a tuner already on the right multiplex,
